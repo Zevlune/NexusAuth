@@ -15,6 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../../demo/src/Demo.Shared/ConsoleResponseOutput.cs" Link="Demo/ConsoleResponseOutput.cs" />
     <None Include="smtp.qq.local.json" CopyToOutputDirectory="PreserveNewest" Condition="Exists('smtp.qq.local.json')" />
   </ItemGroup>
 </Project>

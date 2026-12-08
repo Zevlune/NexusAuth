@@ -12,6 +12,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../Demo.Shared/ConsoleResponseOutput.cs" Link="Shared/ConsoleResponseOutput.cs" />
     <Compile Include="../../../src/NexusAuth.Shared/OAuth/OAuthClientAssertionTypes.cs" Link="Shared/OAuthClientAssertionTypes.cs" />
     <Compile Include="../../../src/NexusAuth.Shared/OAuth/OAuthGrantTypes.cs" Link="Shared/OAuthGrantTypes.cs" />
   </ItemGroup>
