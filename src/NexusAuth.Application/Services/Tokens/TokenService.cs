@@ -46,6 +46,7 @@ public class TokenService(
         CancellationToken ct = default)
     {
         var now = DateTime.UtcNow;
+        var issuedAt = new DateTimeOffset(now);
         var jti = Guid.NewGuid().ToString();
         var resolvedAudience = await ResolveAudienceAsync(scope, audience, ct);
 
@@ -55,7 +56,11 @@ public class TokenService(
             new("client_id", clientId),
             new("scope", scope),
             new(JwtRegisteredClaimNames.Jti, jti),
-            new(JwtRegisteredClaimNames.Iat, new DateTimeOffset(now).ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
+            new(JwtRegisteredClaimNames.Iat, issuedAt.ToUnixTimeSeconds().ToString(), ClaimValueTypes.Integer64),
+            new(
+                AccessTokenGrantStateValidator.IssuedAtMicrosecondsClaim,
+                ((issuedAt.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10).ToString(CultureInfo.InvariantCulture),
+                ClaimValueTypes.Integer64),
         };
 
         if (userId.HasValue)
@@ -382,9 +387,18 @@ public class TokenService(
             newRefreshToken.Entity,
             ct);
         if (rotatedToken is null)
-            return RefreshFailure(existingToken.ClientId, "RefreshTokenRotationFailed", "Refresh token has been revoked, expired, or already used.");
+        {
+            // A concurrent refresh may have rotated the token after our initial
+            // read. Reload once to distinguish that race from an expired or
+            // explicitly revoked token, then revoke the newly issued descendant.
+            var currentToken = await refreshTokenRepository.FindByTokenHashAsync(
+                existingToken.TokenHash,
+                ct);
+            if (currentToken is { IsRevoked: true })
+                await RevokeFamilyOnReuseAsync(currentToken, ct);
 
-        await RecordRotationAsync(existingToken, ct);
+            return RefreshFailure(existingToken.ClientId, "RefreshTokenRotationFailed", "Refresh token has been revoked, expired, or already used.");
+        }
 
         logger.LogLuckInformation(
             "Refresh token rotation succeeded. ClientId={ClientId} UserId={UserId} Outcome={Outcome}",
@@ -556,23 +570,28 @@ public class TokenService(
             return;
         }
 
+        ClaimsPrincipal principal;
+        JwtSecurityToken jwt;
+        string jti;
+        string? tokenClientId;
         try
         {
-            var principal = handler.ValidateToken(
+            principal = handler.ValidateToken(
                 accessToken,
                 signingCredentialsProvider.CreateTokenValidationParameters(_jwtOptions.Issuer, null),
                 out var validatedToken);
 
-            var jti = GetClaimValue(principal, JwtRegisteredClaimNames.Jti, ClaimTypes.SerialNumber);
-            if (string.IsNullOrWhiteSpace(jti))
+            var tokenIdentifier = GetClaimValue(principal, JwtRegisteredClaimNames.Jti, ClaimTypes.SerialNumber);
+            if (string.IsNullOrWhiteSpace(tokenIdentifier))
             {
                 logger.LogLuckWarning(
                     "Access token revocation skipped. Reason={ReasonCode} Outcome={Outcome}",
                     ["TokenIdentifierMissing", "TokenIdentifierMissing"]);
                 return;
             }
+            jti = tokenIdentifier;
 
-            var tokenClientId = principal.FindFirst("client_id")?.Value;
+            tokenClientId = principal.FindFirst("client_id")?.Value;
             if (!string.IsNullOrWhiteSpace(clientId)
                 && !string.Equals(tokenClientId, clientId, StringComparison.Ordinal))
             {
@@ -582,35 +601,54 @@ public class TokenService(
                 return;
             }
 
-            var existing = await tokenBlacklistRepository.FindByJtiAsync(jti, ct);
-            if (existing is not null)
+            if (validatedToken is not JwtSecurityToken validatedJwt)
             {
                 logger.LogLuckWarning(
                     "Access token revocation skipped. Reason={ReasonCode} Outcome={Outcome}",
-                    ["TokenAlreadyRevoked", "TokenAlreadyRevoked"]);
+                    ["TokenNotReadable", "TokenNotReadable"]);
                 return;
             }
 
-            var jwt = (JwtSecurityToken)validatedToken;
-            var entry = TokenBlacklistEntry.Create(
-                jti,
-                principal.FindFirst("token_use")?.Value ?? "access_token",
-                GetClaimValue(principal, JwtRegisteredClaimNames.Sub, ClaimTypes.NameIdentifier),
-                jwt.ValidTo);
-
-            await tokenBlacklistRepository.AddAsync(entry, ct);
-
-            logger.LogLuckInformation(
-                "Access token revoked. ClientId={ClientId} Subject={Subject} Outcome={Outcome}",
-                [tokenClientId, GetClaimValue(principal, JwtRegisteredClaimNames.Sub, ClaimTypes.NameIdentifier), "AccessTokenRevoked"]);
+            jwt = validatedJwt;
         }
-        catch
+        catch (Exception exception) when (exception is SecurityTokenException or ArgumentException)
         {
             // OAuth revocation should not leak token validity details.
             logger.LogLuckWarning(
                 "Access token revocation skipped. Reason={ReasonCode} Outcome={Outcome}",
                 ["TokenValidationFailed", "TokenValidationFailed"]);
+            return;
         }
+
+        var subject = GetClaimValue(principal, JwtRegisteredClaimNames.Sub, ClaimTypes.NameIdentifier);
+
+        var existing = await FindBlacklistEntryAsync(jti, ct);
+        if (existing is not null)
+        {
+            logger.LogLuckWarning(
+                "Access token revocation skipped. Reason={ReasonCode} Outcome={Outcome}",
+                ["TokenAlreadyRevoked", "TokenAlreadyRevoked"]);
+            return;
+        }
+
+        var entry = TokenBlacklistEntry.Create(
+            jti,
+            principal.FindFirst("token_use")?.Value ?? "access_token",
+            subject,
+            jwt.ValidTo);
+
+        if (!await TryAddBlacklistEntryAsync(entry, ct))
+        {
+            // A concurrent request persisted this jti first. Revocation remains idempotent.
+            logger.LogLuckWarning(
+                "Access token revocation skipped. Reason={ReasonCode} Outcome={Outcome}",
+                ["TokenAlreadyRevoked", "TokenAlreadyRevoked"]);
+            return;
+        }
+
+        logger.LogLuckInformation(
+            "Access token revoked. ClientId={ClientId} Subject={Subject} Outcome={Outcome}",
+            [tokenClientId, subject, "AccessTokenRevoked"]);
     }
 
     /// <summary>
@@ -634,30 +672,41 @@ public class TokenService(
             [presentedToken.ClientId, presentedToken.UserId, revokedCount, "RefreshTokenReuseDetected"]);
     }
 
-    private async Task RecordRotationAsync(RefreshToken rotatedToken, CancellationToken ct)
-    {
-        try
-        {
-            await tokenBlacklistRepository.AddAsync(
-                TokenBlacklistEntry.Create(
-                    BuildRotationMarker(rotatedToken.TokenHash),
-                    RefreshToken.RotationMarkerTokenType,
-                    rotatedToken.UserId.ToString(),
-                    rotatedToken.ExpiresAt),
-                ct);
-        }
-        catch (Exception) when (!ct.IsCancellationRequested)
-        {
-            // 中文注释：轮换本身已经成功提交；标记写入失败只会让这一枚旧 token 失去重放检测，不影响本次刷新。
-            logger.LogLuckWarning(
-                "Refresh token rotation marker could not be stored. ClientId={ClientId} UserId={UserId} Outcome={Outcome}",
-                [rotatedToken.ClientId, rotatedToken.UserId, "RefreshTokenRotationMarkerFailed"]);
-        }
-    }
-
     private static string BuildRotationMarker(string tokenHash)
     {
         return RefreshToken.BuildRotationMarkerJti(tokenHash);
+    }
+
+    private async Task<TokenBlacklistEntry?> FindBlacklistEntryAsync(string jti, CancellationToken ct)
+    {
+        try
+        {
+            return await tokenBlacklistRepository.FindByJtiAsync(jti, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            throw new TokenRevocationStorageException("read", exception);
+        }
+    }
+
+    private async Task<bool> TryAddBlacklistEntryAsync(TokenBlacklistEntry entry, CancellationToken ct)
+    {
+        try
+        {
+            return await tokenBlacklistRepository.TryAddAsync(entry, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            throw new TokenRevocationStorageException("write", exception);
+        }
     }
 
     /// <summary>

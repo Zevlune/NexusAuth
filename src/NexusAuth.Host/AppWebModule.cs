@@ -96,6 +96,7 @@ public class AppWebModule : LuckAppModule
             .ValidateOnStart();
         services.AddMemoryCache();
         services.AddScoped<IConsentStore, ConsentStore>();
+        services.AddScoped<IAuthorizationReauthenticationStore, AuthorizationReauthenticationStore>();
         services.AddOptions<TotpOptions>()
             .Bind(configuration.GetSection(TotpOptions.SectionName))
             .Validate(options => !string.IsNullOrWhiteSpace(options.Issuer), "Totp:Issuer is required.")

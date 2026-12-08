@@ -231,6 +231,15 @@ public class AuthorizationService(
 
     private static bool VerifyPkce(string codeVerifier, string codeChallenge, string? codeChallengeMethod)
     {
+        // RFC 7636 section 4.1: code_verifier is 43-128 unreserved ASCII
+        // characters. Reject malformed values before hashing so low-entropy or
+        // incorrectly encoded verifiers cannot be treated as valid secrets.
+        if (codeVerifier.Length is < 43 or > 128
+            || !codeVerifier.All(IsPkceVerifierCharacter))
+        {
+            return false;
+        }
+
         if (codeChallengeMethod == PkceMethods.S256)
         {
             var hash = SHA256.HashData(Encoding.ASCII.GetBytes(codeVerifier));
@@ -238,11 +247,14 @@ public class AuthorizationService(
                 .Replace('+', '-')
                 .Replace('/', '_')
                 .TrimEnd('=');
-            return computed == codeChallenge;
+            return string.Equals(computed, codeChallenge, StringComparison.Ordinal);
         }
 
         return false;
     }
+
+    private static bool IsPkceVerifierCharacter(char value) =>
+        char.IsAsciiLetterOrDigit(value) || value is '-' or '.' or '_' or '~';
 }
 
 public record AuthorizationCodeResult(

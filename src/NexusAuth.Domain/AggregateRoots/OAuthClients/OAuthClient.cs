@@ -54,6 +54,12 @@ public class OAuthClient : AggregateRootWithIdentity<Guid>
     public DateTimeOffset CreatedAt { get; private set; }
 
     /// <summary>
+    /// Access tokens issued at or before this instant are no longer valid.
+    /// Re-enabling the client does not move this value backwards.
+    /// </summary>
+    public DateTimeOffset? AccessTokensInvalidBefore { get; private set; }
+
+    /// <summary>
     /// EF Core constructor
     /// </summary>
     private OAuthClient(Guid id) : base(id)
@@ -208,6 +214,7 @@ public class OAuthClient : AggregateRootWithIdentity<Guid>
         string? jwksUri = null,
         bool? requireConsent = null)
     {
+        var now = DateTimeOffset.UtcNow;
         var normalizedAuthMethod = tokenEndpointAuthMethod is null
             ? TokenEndpointAuthMethod
             : NormalizeTokenEndpointAuthMethod(tokenEndpointAuthMethod);
@@ -221,6 +228,20 @@ public class OAuthClient : AggregateRootWithIdentity<Guid>
         var updatedJwksUri = jwksUri is null ? JwksUri : NormalizeNullableValue(jwksUri);
         var updatedRedirectUris = redirectUris?.ToList();
         var updatedPostLogoutRedirectUris = postLogoutRedirectUris?.ToList();
+        var updatedAllowedScopes = allowedScopes?.ToList();
+        var updatedAllowedGrantTypes = allowedGrantTypes?.ToList();
+        var scopePermissionsChanged = updatedAllowedScopes is not null
+            && !AllowedScopes.ToHashSet(StringComparer.Ordinal)
+                .SetEquals(updatedAllowedScopes);
+        var grantPermissionsChanged = updatedAllowedGrantTypes is not null
+            && !AllowedGrantTypes.ToHashSet(StringComparer.OrdinalIgnoreCase)
+                .SetEquals(updatedAllowedGrantTypes);
+        var authenticationConfigurationChanged =
+            !string.Equals(TokenEndpointAuthMethod, normalizedAuthMethod, StringComparison.Ordinal)
+            || !string.Equals(Jwks, updatedJwks, StringComparison.Ordinal)
+            || !string.Equals(JwksUri, updatedJwksUri, StringComparison.Ordinal);
+        var isBeingDeactivated = isActive == false && IsActive;
+        var isBeingActivated = isActive == true && !IsActive;
 
         ValidateTokenEndpointAuthentication(normalizedAuthMethod, updatedSecrets, updatedJwks, updatedJwksUri);
         ValidatePublicClientGrantTypes(normalizedAuthMethod, updatedGrantTypes);
@@ -245,8 +266,8 @@ public class OAuthClient : AggregateRootWithIdentity<Guid>
         if (updatedPostLogoutRedirectUris is { })
             PostLogoutRedirectUris = updatedPostLogoutRedirectUris;
         
-        if (allowedScopes is { })
-            AllowedScopes = [.. allowedScopes];
+        if (updatedAllowedScopes is { })
+            AllowedScopes = updatedAllowedScopes;
         
         AllowedGrantTypes = updatedGrantTypes;
         
@@ -265,6 +286,29 @@ public class OAuthClient : AggregateRootWithIdentity<Guid>
 
         Jwks = updatedJwks;
         JwksUri = updatedJwksUri;
+
+        if (isBeingDeactivated
+            || isBeingActivated
+            || scopePermissionsChanged
+            || grantPermissionsChanged
+            || authenticationConfigurationChanged)
+        {
+            InvalidateAccessTokens(now);
+        }
+    }
+
+    public void InvalidateAccessTokens(DateTimeOffset now)
+    {
+        // iat_us resolves event order within a second. A strict greater-than
+        // comparison rejects tokens issued before the security event.
+        var cutoffTicks = now.UtcTicks / 10 * 10;
+        if (AccessTokensInvalidBefore.HasValue
+            && cutoffTicks <= AccessTokensInvalidBefore.Value.UtcTicks)
+        {
+            cutoffTicks = AccessTokensInvalidBefore.Value.UtcTicks + 10;
+        }
+
+        AccessTokensInvalidBefore = new DateTimeOffset(cutoffTicks, TimeSpan.Zero);
     }
 
     public bool AllowsTokenEndpointAuthMethod(string tokenEndpointAuthMethod)

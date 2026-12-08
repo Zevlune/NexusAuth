@@ -8,7 +8,7 @@
 
 | 配置或准备项 | 是否必须 | 说明 |
 | --- | --- | --- |
-| PostgreSQL 数据库及表结构 | 必须 | 先执行仓库的 `production-init.sql` 初始化新库；Host 不自动建表或迁移 |
+| PostgreSQL 数据库及表结构 | 必须 | 新库执行仓库的 `production-init.sql`；已有库在升级邮箱验证码状态前按 3.4 节执行迁移；Host 不自动建表或迁移 |
 | `ConnectionStrings:Default` | 必须核对并配置 | 必须能连接实际数据库，包含正确账号、密码及 `Search Path=nexusauth`；不要依赖代码中的本机回退连接串 |
 | `Jwt:Issuer` | 必须核对并配置 | 对外访问的认证服务地址；本地默认 `http://localhost:5100`，生产使用实际 HTTPS 地址，并与客户端 Authority 一致 |
 | `Jwt:DefaultAudience` | 必须保留有效值 | 默认 `NexusAuth`，未从请求或 API 资源解析到 audience 时使用；可以沿用默认值 |
@@ -140,6 +140,22 @@ psql --host=127.0.0.1 --port=5432 --username=YOUR_DATABASE_USER \
 ```
 
 `production-init.sql` 是新库的最终建表脚本，含 `CREATE TABLE`，不是已有库的通用升级脚本。Compose 初始化钩子只对全新数据卷执行；已有库缺表时需要准备对应迁移。Host 不会执行 `Migrate` 或 `EnsureCreated`。
+
+### 3.4 已有数据库的邮箱验证码挑战状态迁移
+
+全新数据库由当前 `production-init.sql` 直接创建共享验证码挑战表。已有数据库必须在启动升级后的 Host 前先备份并核对连接目标，然后开启 `ON_ERROR_STOP=1` 执行：
+
+```bash
+psql --host=127.0.0.1 --port=5432 --username=YOUR_DATABASE_USER \
+  --dbname=nexusauth --set=ON_ERROR_STOP=1 \
+  --file=database/migrations/20261205_01_email_verification_state.sql
+```
+
+迁移文件为 [`database/migrations/20261205_01_email_verification_state.sql`](../../database/migrations/20261205_01_email_verification_state.sql)，是只新增验证码挑战表和相关索引的增量迁移，可重复执行。迁移不会创建或删除历史 `nexusauth.email_verification_rate_limits` 表；已有该表的数据库会保留其中数据，新版本不再读取、写入或清理该表。所有提供邮箱验证码服务的实例都必须升级并连接同一数据库及 `nexusauth` schema；切换期间不要混跑旧的进程内存验证码版本和新的数据库挑战版本。运行时数据库账号需要验证码挑战表的常规 DML 权限；执行迁移或初始化还需要在 `nexusauth` schema 中创建表和索引的权限。
+
+该迁移不增加 SMTP 配置，现有验证码冷却、有效期配置和用户流程保持不变。发送冷却和每小时 10 封额度由每个 Host 进程内存维护，节点间不共享，重启后清零。
+
+Host 认证数据清理会按 `DataRetention:SweepIntervalMinutes`（默认 5 分钟）删除过期邮箱验证码挑战。关闭 `DataRetention:Enabled` 会停止这项清理。历史邮箱限流表不会由新版本自动清理或删除。
 
 ## 4. JWT 与生产环境必需配置
 
@@ -307,7 +323,7 @@ Host 不提供客户端、API 资源或 SCIM/Open API 凭证管理端点。业�
 
 根 Compose 已持久化上述目录。Host 没有提供自定义 Data Protection 路径的 appsettings 配置节；更换容器用户时需要核对实际默认 key ring 位置。丢失旧 key ring 会导致 Cookie 失效和已有 TOTP secret 无法解密。
 
-多实例需共享兼容的 Data Protection key ring、应用标识和签名材料；当前邮箱验证码及部分挑战防重放状态使用进程内缓存，共享数据库与 key ring 并不足以使这些状态跨实例共享。
+多实例需共享兼容的 Data Protection key ring、应用标识和签名材料。邮箱验证码挑战、失败次数和一次性消费状态存储在 PostgreSQL，使用同一数据库及 `nexusauth` schema 的实例可直接共享。发送冷却和每小时 10 封额度由每个 Host 进程内存维护，节点间不共享，重启后清零；需要全局发送限流时，应使用网关或专门的共享限流组件。
 
 ## 7. 功能配置
 
@@ -349,7 +365,7 @@ Host 不提供客户端、API 资源或 SCIM/Open API 凭证管理端点。业�
 }
 ```
 
-只把 `Enabled` 改为 `true` 而保留空密码，会导致启动校验失败。SMTP 关闭不代表页面入口全部隐藏，但实际发信不可用。验证码为 6 位数字，默认冷却 60 秒、有效 5 分钟；当前存储在进程内存中。
+只把 `Enabled` 改为 `true` 而保留空密码，会导致启动校验失败。SMTP 关闭不代表页面入口全部隐藏，但实际发信不可用。验证码为 6 位数字，默认有效 5 分钟。验证码挑战、失败次数和一次性消费状态存储在 PostgreSQL，并由使用同一数据库及 `nexusauth` schema 的实例共享。发送冷却按 `Smtp:VerificationCodeCooldownSeconds` 配置，默认 60 秒；每个 Host 进程对每个邮箱每小时最多发送 10 封。发送限流状态只存在于进程内存，节点间不共享，重启后清零；需要全局效果时应在网关或专门的共享限流组件实施。升级已有数据库时按 3.4 节执行迁移；不需要新增 SMTP 配置。
 
 ### 7.2 登录流程、会话和 TOTP
 
@@ -518,6 +534,8 @@ curl --fail --silent --show-error http://localhost:5100/.well-known/jwks.json
 
 SCIM 和 Open API 的调用凭证通过 Workbench 管理，不是给任意登录用户直接使用的管理接口。只启用功能开关不会自动创建凭证。
 
+`/connect/introspect` 和 `/connect/userinfo` 在 JWT 签名、issuer、audience 与时效验证通过后，还会在线检查客户端和资源是否启用、scope 是否仍由客户端允许、资源关联是否仍存在，以及 token 的签发时间是否晚于客户端/资源的 `CreatedAt` 和持久化失效截止点。新 token 使用与 `iat` 同秒且受签名保护的 `iat_us` 精确定位签发时刻；旧 token 缺少该 claim 时回退到整秒保守判断。停用、删除或撤回授权会推进截止点；之后重新启用不会让旧 access token 复活。删除后以相同 `client_id` 或 audience 重建的实体也会拒绝更早签发的 token。只做离线 JWT 验签的业务资源不会即时应用这些变化，除非自行调用 introspection 或执行等价的在线状态检查。
+
 ## 9. 常见问题
 
 | 现象 | 优先检查 |
@@ -528,10 +546,12 @@ SCIM 和 Open API 的调用凭证通过 Workbench 管理，不是给任意登录
 | 证书密码错误，改密码后仍不能启动 | 配置密码必须匹配已有 PFX；修改配置不会重新生成已有文件 |
 | Discovery 能打开，但登录报数据库错误 | 检查连接串、数据库连通性和表结构；Discovery 不查询数据库 |
 | 数据库连接成功但报 relation 不存在 | 核对目标数据库、`Search Path=nexusauth` 及 schema 是否初始化；已有卷不会再次执行初始化钩子 |
+| 升级后邮箱验证码接口报验证码状态表不存在 | 在启动升级后的 Host 前对已有数据库执行 `database/migrations/20261205_01_email_verification_state.sql` |
 | BootstrapAdmin 导致启动失败 | 用户名和密码必须成对配置；同名普通账号默认不能自动提升 |
 | 修改 Bootstrap 密码没有改变账号密码 | Bootstrap 只负责创建，不重置已有系统账号的密码 |
 | Passkey 无法注册或登录 | 核对 `Enabled`、RP ID、Origin 的协议/域名/端口；源码默认 Origin 是 `5200`，与默认监听 `5100` 不同 |
 | SMTP 启用后启动失败 | 按第 7 节补齐 SMTP 字段并检查端口、安全模式、冷却和有效期约束 |
+| 多实例部署后邮箱每小时能发出超过 10 封 | 发送额度按 Host 进程独立计算；需要全局限制时在网关或专门的共享限流组件实施 |
 | Production 访问 Swagger 返回 404 | 默认关闭；确需开放时在环境 JSON 设置 `Swagger:Enabled=true` |
 | 关闭 SCIM 后返回 404 | 预期行为，`Scim:Enabled=false` 会移除控制器注册 |
 | 代理后所有请求记录为同一个 IP | 配置 `ClientIp` 可信代理和转发头；不能仅设置请求头而不配置可信来源 |

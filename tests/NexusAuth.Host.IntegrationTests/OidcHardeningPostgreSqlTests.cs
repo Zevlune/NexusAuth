@@ -12,6 +12,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using NexusAuth.Application.Services.ExternalIdentity;
 using NexusAuth.Domain.AggregateRoots.ApiResources;
 using NexusAuth.Domain.AggregateRoots.OAuthClients;
+using NexusAuth.Domain.AggregateRoots.Users;
 using NexusAuth.Domain.Entities;
 using NexusAuth.Domain.Repositories;
 using NexusAuth.Persistence.Repositories;
@@ -28,6 +29,76 @@ namespace NexusAuth.Host.IntegrationTests;
 /// </summary>
 public sealed class OidcHardeningPostgreSqlTests
 {
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Grant_exchange_locks_user_security_state_until_transaction_finishes(bool _)
+    {
+        await using var context = CreateContext();
+        var user = User.Create($"grant-lock-{Guid.NewGuid():N}", "test-password", "Grant lock");
+        context.Add(user);
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+        try
+        {
+            var exchange = new GrantExchangeTransaction(new TestUnitOfWork(context));
+            await exchange.ExecuteAsync(async ct =>
+            {
+                Assert.NotNull(await exchange.LockUserAsync(user.Id, ct));
+                await using var contender = new NpgsqlConnection(Connection());
+                await contender.OpenAsync(ct);
+                await using var command = contender.CreateCommand();
+                command.CommandText = "SET lock_timeout = '250ms'; UPDATE nexusauth.users SET token_invalid_before = now() WHERE id = @id";
+                command.Parameters.AddWithValue("id", user.Id);
+                var failure = await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteNonQueryAsync(ct));
+                Assert.Equal(PostgresErrorCodes.LockNotAvailable, failure.SqlState);
+                return (true, true);
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            context.ChangeTracker.Clear();
+            await context.Set<User>().Where(item => item.Id == user.Id).ExecuteDeleteAsync();
+        }
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Failed_grant_exchange_rolls_back_consumption_and_refresh_issuance(bool _)
+    {
+        await using var context = CreateContext();
+        var clientId = $"grant-rollback-{Guid.NewGuid():N}";
+        var client = OAuthClient.Create(clientId, "Grant rollback test");
+        var code = AuthorizationCode.Create(clientId, Guid.NewGuid(), "https://client.example/cb", OidcScopes.OpenId);
+        context.AddRange(client, code.Entity);
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+        try
+        {
+            var unitOfWork = new TestUnitOfWork(context);
+            var exchange = new GrantExchangeTransaction(unitOfWork);
+            var codes = new AuthorizationCodeRepository(unitOfWork);
+            var refreshTokens = new RefreshTokenRepository(unitOfWork);
+            var refresh = RefreshToken.Create(clientId, code.Entity.UserId, OidcScopes.OpenId);
+            await exchange.ExecuteAsync(async ct =>
+            {
+                Assert.NotNull(await codes.ConsumeAsync(code.RawCode, clientId, ct));
+                await refreshTokens.AddAsync(refresh.Entity, ct);
+                return (false, false);
+            }, CancellationToken.None);
+
+            context.ChangeTracker.Clear();
+            Assert.False((await codes.FindByCodeAsync(code.RawCode))!.IsUsed);
+            Assert.Null(await refreshTokens.FindByTokenAsync(refresh.RawToken));
+        }
+        finally
+        {
+            context.ChangeTracker.Clear();
+            await context.Set<OAuthClient>().Where(item => item.Id == client.Id).ExecuteDeleteAsync();
+        }
+    }
+
     [PostgreSqlTheory]
     [Trait("Category", "PostgreSql")]
     [InlineData(true)]
@@ -84,6 +155,11 @@ public sealed class OidcHardeningPostgreSqlTests
         Assert.Equal(DeviceAuthorizationStatus.Pending, devices.Single(device => device.Id == otherDevice.Id).Status);
         Assert.Equal(0, await context.Set<ClientApiResource>().CountAsync(association => association.ClientId == targetClientId));
         Assert.Equal(1, await context.Set<ClientApiResource>().CountAsync(association => association.ClientId == otherClientId));
+        var clients = await context.OAuthClients.AsNoTracking()
+            .Where(client => client.Id == targetClientId || client.Id == otherClientId)
+            .ToDictionaryAsync(client => client.Id, client => client.AccessTokensInvalidBefore);
+        Assert.NotNull(clients[targetClientId]);
+        Assert.Null(clients[otherClientId]);
     }
 
     [PostgreSqlTheory]
@@ -167,6 +243,90 @@ public sealed class OidcHardeningPostgreSqlTests
             ("client_id", clientId),
             ("refresh_token", descendant)));
         Assert.Equal("invalid_grant", (await ReadAsync(afterReplay)).GetProperty("error").GetString());
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Concurrent_refresh_token_rotation_commits_one_replacement_and_marker(bool _)
+    {
+        var clientId = $"rotation-race-{Guid.NewGuid():N}";
+        var userId = Guid.NewGuid();
+        var original = RefreshToken.Create(clientId, userId, OidcScopes.OpenId).Entity;
+
+        await using (var seed = CreateContext())
+        {
+            seed.Add(OAuthClient.Create(clientId, "Rotation race client"));
+            seed.Add(original);
+            await seed.SaveChangesAsync();
+        }
+
+        var firstReplacement = RefreshToken.Create(clientId, userId, OidcScopes.OpenId).Entity;
+        var secondReplacement = RefreshToken.Create(clientId, userId, OidcScopes.OpenId).Entity;
+        await using var firstContext = CreateContext();
+        await using var secondContext = CreateContext();
+        var results = await Task.WhenAll(
+            new RefreshTokenRepository(new TestUnitOfWork(firstContext)).RotateAsync(
+                original.TokenHash,
+                clientId,
+                firstReplacement),
+            new RefreshTokenRepository(new TestUnitOfWork(secondContext)).RotateAsync(
+                original.TokenHash,
+                clientId,
+                secondReplacement));
+
+        Assert.Single(results, result => result is not null);
+        Assert.Single(results, result => result is null);
+
+        await using var verify = CreateContext();
+        Assert.True((await verify.RefreshTokens.AsNoTracking().SingleAsync(token => token.Id == original.Id)).IsRevoked);
+        Assert.Equal(
+            1,
+            await verify.RefreshTokens.CountAsync(token =>
+                token.ClientId == clientId
+                && token.UserId == userId
+                && !token.IsRevoked));
+        Assert.True(await verify.TokenBlacklistEntries.AnyAsync(entry =>
+            entry.Jti == RefreshToken.BuildRotationMarkerJti(original.TokenHash)
+            && entry.TokenType == RefreshToken.RotationMarkerTokenType));
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Rotation_marker_failure_rolls_back_parent_revocation_and_replacement(bool _)
+    {
+        var clientId = $"rotation-failure-{Guid.NewGuid():N}";
+        var userId = Guid.NewGuid();
+        var original = RefreshToken.Create(clientId, userId, OidcScopes.OpenId).Entity;
+        var replacement = RefreshToken.Create(clientId, userId, OidcScopes.OpenId).Entity;
+        var conflictingMarker = TokenBlacklistEntry.Create(
+            RefreshToken.BuildRotationMarkerJti(original.TokenHash),
+            RefreshToken.RotationMarkerTokenType,
+            userId.ToString(),
+            original.ExpiresAt);
+
+        await using (var seed = CreateContext())
+        {
+            seed.Add(OAuthClient.Create(clientId, "Rotation failure client"));
+            seed.AddRange(original, conflictingMarker);
+            await seed.SaveChangesAsync();
+        }
+
+        await using (var context = CreateContext())
+        {
+            var repository = new RefreshTokenRepository(new TestUnitOfWork(context));
+            await Assert.ThrowsAsync<DbUpdateException>(() =>
+                repository.RotateAsync(original.TokenHash, clientId, replacement));
+        }
+
+        await using var verify = CreateContext();
+        Assert.False((await verify.RefreshTokens.AsNoTracking().SingleAsync(token => token.Id == original.Id)).IsRevoked);
+        Assert.False(await verify.RefreshTokens.AnyAsync(token => token.Id == replacement.Id));
+        Assert.Equal(
+            1,
+            await verify.TokenBlacklistEntries.CountAsync(entry =>
+                entry.Jti == RefreshToken.BuildRotationMarkerJti(original.TokenHash)));
     }
 
     [PostgreSqlTheory]

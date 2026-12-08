@@ -210,6 +210,7 @@ public class TokenGrantStrategyTests
         policy.BlockedUsers.Add(user.Id);
         var issued = 0;
         var services = Services();
+        services.AddSingleton(AcceptingDeviceClient());
         services.AddSingleton(Stub<IUserService>((method, args) =>
             method.Name == nameof(IUserService.FindByIdAsync) && (Guid)args![0]! == user.Id
                 ? Task.FromResult<User?>(user)
@@ -217,7 +218,7 @@ public class TokenGrantStrategyTests
         services.AddSingleton(Stub<ISecurityPolicyService>((method, _) =>
             method.Name == nameof(ISecurityPolicyService.CheckUser) ? policy.Service.CheckUser(user) : null));
         services.AddSingleton(Stub<IDeviceAuthorizationService>((method, _) =>
-            method.Name == nameof(IDeviceAuthorizationService.PollAsync)
+            method.Name == nameof(IDeviceAuthorizationService.PollAuthenticatedAsync)
                 ? Task.FromResult(DeviceAuthorizationPollResult.Success(user.Id, "client", OidcScopes.OpenId))
                 : null));
         services.AddSingleton(Stub<ITokenService>((_, _) =>
@@ -241,6 +242,7 @@ public class TokenGrantStrategyTests
     {
         var user = User.Create("device-user", "test-password", "Device User");
         var services = Services();
+        services.AddSingleton(AcceptingDeviceClient());
         services.AddSingleton(Stub<IUserService>((method, args) =>
             method.Name == nameof(IUserService.FindByIdAsync) && (Guid)args![0]! == user.Id
                 ? Task.FromResult<User?>(user)
@@ -248,7 +250,7 @@ public class TokenGrantStrategyTests
         services.AddSingleton(Stub<ISecurityPolicyService>((method, _) =>
             method.Name == nameof(ISecurityPolicyService.CheckUser) ? PolicyCheckResult.Success() : null));
         services.AddSingleton(Stub<IDeviceAuthorizationService>((method, _) =>
-            method.Name == nameof(IDeviceAuthorizationService.PollAsync)
+            method.Name == nameof(IDeviceAuthorizationService.PollAuthenticatedAsync)
                 ? Task.FromResult(DeviceAuthorizationPollResult.Success(user.Id, "client", OidcScopes.OpenId))
                 : null));
         services.AddSingleton(Stub<ITokenService>((method, _) =>
@@ -266,10 +268,57 @@ public class TokenGrantStrategyTests
     }
 
     [Fact]
+    public async Task Device_client_assertion_is_consumed_before_the_exchange_transaction()
+    {
+        var user = User.Create("device-assertion", "test-password", "Device User");
+        var transaction = new RecordingDeviceExchange(user);
+        var assertionUsed = false;
+        var client = OAuthClient.Create("client", "Device client", allowedGrantTypes: [OAuthGrantTypes.DeviceCode]);
+        var services = Services();
+        services.AddSingleton<IGrantExchangeTransaction>(transaction);
+        services.AddSingleton(Stub<IClientService>((_, _) =>
+        {
+            Assert.False(transaction.InTransaction);
+            if (assertionUsed)
+                return Task.FromResult(ClientAuthenticationResult.Failure("invalid_client", "assertion replay"));
+            assertionUsed = true;
+            return Task.FromResult(ClientAuthenticationResult.Success(client));
+        }));
+        services.AddSingleton(Stub<ISecurityPolicyService>((_, _) => PolicyCheckResult.Success()));
+        services.AddSingleton(Stub<IDeviceAuthorizationService>((method, _) =>
+            method.Name == nameof(IDeviceAuthorizationService.PollAuthenticatedAsync)
+                ? Task.FromResult(DeviceAuthorizationPollResult.Success(user.Id, "client", OidcScopes.OpenId))
+                : throw new InvalidOperationException("Client was authenticated twice.")));
+        services.AddSingleton(Stub<ITokenService>((_, _) => throw new TokenIssuanceException("signing failed")));
+        using var provider = services.BuildServiceProvider();
+        var request = new TokenRequest(OAuthGrantTypes.DeviceCode, "client", DeviceCode: "device-code");
+        AssertError(await ExecuteAsync(provider, Context(request)), 400, "invalid_grant");
+        AssertError(await ExecuteAsync(provider, Context(request)), 401, "invalid_client");
+        Assert.Equal(1, transaction.Executions);
+    }
+
+    private sealed class RecordingDeviceExchange(User user) : IGrantExchangeTransaction
+    {
+        public bool InTransaction { get; private set; }
+        public int Executions { get; private set; }
+
+        public async Task<T> ExecuteAsync<T>(Func<CancellationToken, Task<(T Result, bool Commit)>> action, CancellationToken ct)
+        {
+            InTransaction = true;
+            Executions++;
+            try { return (await action(ct)).Result; }
+            finally { InTransaction = false; }
+        }
+
+        public Task<User?> LockUserAsync(Guid userId, CancellationToken ct) => Task.FromResult<User?>(user);
+    }
+
+    [Fact]
     public async Task Device_code_server_faults_are_not_reported_as_invalid_grant()
     {
         var user = User.Create("device-user", "test-password", "Device User");
         var services = Services();
+        services.AddSingleton(AcceptingDeviceClient());
         services.AddSingleton(Stub<IUserService>((method, args) =>
             method.Name == nameof(IUserService.FindByIdAsync) && (Guid)args![0]! == user.Id
                 ? Task.FromResult<User?>(user)
@@ -277,7 +326,7 @@ public class TokenGrantStrategyTests
         services.AddSingleton(Stub<ISecurityPolicyService>((method, _) =>
             method.Name == nameof(ISecurityPolicyService.CheckUser) ? PolicyCheckResult.Success() : null));
         services.AddSingleton(Stub<IDeviceAuthorizationService>((method, _) =>
-            method.Name == nameof(IDeviceAuthorizationService.PollAsync)
+            method.Name == nameof(IDeviceAuthorizationService.PollAuthenticatedAsync)
                 ? Task.FromResult(DeviceAuthorizationPollResult.Success(user.Id, "client", OidcScopes.OpenId))
                 : null));
         services.AddSingleton(Stub<ITokenService>((method, _) =>
@@ -349,9 +398,10 @@ public class TokenGrantStrategyTests
     public async Task Device_poll_errors_preserve_oauth_status_and_interval(string pollError, int status, string error, bool interval)
     {
         var services = Services();
+        services.AddSingleton(AcceptingDeviceClient());
         services.AddSingleton(Stub<IDeviceAuthorizationService>((method, args) =>
         {
-            Assert.Equal(nameof(IDeviceAuthorizationService.PollAsync), method.Name);
+            Assert.Equal(nameof(IDeviceAuthorizationService.PollAuthenticatedAsync), method.Name);
             Assert.Equal("device-code", args![1]);
             return Task.FromResult(DeviceAuthorizationPollResult.Failure(pollError, "poll failed", 9));
         }));
@@ -544,6 +594,32 @@ public class TokenGrantStrategyTests
         Assert.Equal(1, userPolicyChecks);
     }
 
+    [Fact]
+    public async Task Authorization_code_from_before_security_reset_cannot_issue_tokens()
+    {
+        var user = User.Create("reset-user", "test-password", "Reset user");
+        var authenticatedAt = DateTimeOffset.UtcNow.AddMinutes(-2);
+        user.InvalidateTokens(DateTimeOffset.UtcNow.AddMinutes(-1));
+        var issuanceAttempted = false;
+        var services = Services();
+        services.AddSingleton(Stub<IClientService>((_, _) => Task.FromResult(ClientAuthenticationResult.Success(
+            OAuthClient.Create("client", "Test")))));
+        services.AddSingleton(Stub<IAuthorizationService>((_, _) => Task.FromResult(
+            AuthorizationCodeResult.Success(user.Id, "client", "openid", null, null, authenticatedAt, null, "pwd"))));
+        services.AddSingleton(Stub<IUserService>((_, _) => Task.FromResult<User?>(user)));
+        services.AddSingleton(Stub<ISecurityPolicyService>((_, _) => PolicyCheckResult.Success()));
+        services.AddSingleton(Stub<ITokenService>((_, _) => { issuanceAttempted = true; return null; }));
+        using var provider = services.BuildServiceProvider();
+        var result = await ExecuteAsync(provider, Context(new TokenRequest(
+            OAuthGrantTypes.AuthorizationCode, "client", Code: "code", RedirectUri: "https://client/callback")));
+        AssertError(result, 400, "invalid_grant");
+        Assert.False(issuanceAttempted);
+    }
+
+    private static IClientService AcceptingDeviceClient() => Stub<IClientService>((_, _) =>
+        Task.FromResult(ClientAuthenticationResult.Success(OAuthClient.Create("client", "Device client",
+            allowedGrantTypes: [OAuthGrantTypes.DeviceCode]))));
+
     private static IServiceCollection Services()
     {
         var services = AutoDependencyServices.Create();
@@ -555,6 +631,7 @@ public class TokenGrantStrategyTests
         services.AddSingleton(Stub<IAuthorizationService>());
         services.AddSingleton(Stub<IDeviceAuthorizationService>());
         services.AddSingleton(Stub<IUserService>());
+        services.AddSingleton<NexusAuth.Domain.Repositories.IGrantExchangeTransaction, TestGrantExchangeTransaction>();
         services.AddSingleton(Stub<ISecurityPolicyService>());
         services.AddSingleton(Stub<IWeChatMiniProgramLoginService>());
         services.AddSingleton(Stub<IUserRepository>());

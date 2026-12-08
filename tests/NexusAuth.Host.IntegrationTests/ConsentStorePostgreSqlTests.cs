@@ -1,6 +1,7 @@
 using Luck.Framework.UnitOfWorks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using NexusAuth.Domain.AggregateRoots.Users;
 using NexusAuth.Domain.Entities;
 using NexusAuth.Domain.Repositories;
 using NexusAuth.Persistence.Repositories;
@@ -24,6 +25,17 @@ public sealed class ConsentStorePostgreSqlTests
         Assert.Equal(ServiceLifetime.Scoped, descriptor.Lifetime);
     }
 
+    [Fact]
+    public void Consent_grant_model_has_no_user_foreign_key()
+    {
+        using var context = CreateModelContext();
+        var entity = context.Model.FindEntityType(typeof(ConsentGrant));
+        Assert.NotNull(entity);
+        Assert.DoesNotContain(
+            entity.GetForeignKeys(),
+            value => value.PrincipalEntityType.ClrType == typeof(User));
+    }
+
     [PostgreSqlTheory]
     [Trait("Category", "PostgreSql")]
     [InlineData(true)]
@@ -33,6 +45,7 @@ public sealed class ConsentStorePostgreSqlTests
 
         var userId = Guid.NewGuid();
         await using var setupContext = CreateContext();
+        await CreateUserAsync(setupContext, userId);
         var store = CreateStore(setupContext);
         var requestId = await store.CreateRequestAsync(
             userId,
@@ -113,6 +126,7 @@ public sealed class ConsentStorePostgreSqlTests
 
         await using var writeContext1 = CreateContext();
         await using var writeContext2 = CreateContext();
+        await CreateUserAsync(writeContext1, userId);
         await Task.WhenAll(
             CreateStore(writeContext1).SaveGrantAsync(
                 userId,
@@ -213,8 +227,305 @@ public sealed class ConsentStorePostgreSqlTests
             CancellationToken.None));
     }
 
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task User_repository_deletes_grants_without_a_database_foreign_key(bool _)
+    {
+        await InstallUpgradeAsync();
+
+        var userId = Guid.NewGuid();
+        var clientId = $"client-{Guid.NewGuid():N}";
+        await using var context = CreateContext();
+        await CreateUserAsync(context, userId);
+        var store = CreateStore(context);
+        await store.SaveGrantAsync(
+            userId,
+            clientId,
+            OidcScopes.OpenId,
+            null,
+            CancellationToken.None);
+
+        Assert.Equal(0, await GetConsentGrantForeignKeyCountAsync());
+
+        var users = new UserRepository(new TestUnitOfWork(context));
+        var user = await users.FindByIdAsync(userId, CancellationToken.None);
+        Assert.NotNull(user);
+        await users.DeleteAsync(user, CancellationToken.None);
+
+        Assert.False(await context.Set<ConsentGrant>().AnyAsync(
+            grant => grant.UserId == userId,
+            CancellationToken.None));
+        Assert.False(await context.Users.AnyAsync(
+            value => value.Id == userId,
+            CancellationToken.None));
+
+        var missingUserId = Guid.NewGuid();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            store.SaveGrantAsync(
+                missingUserId,
+                clientId,
+                OidcScopes.OpenId,
+                null,
+                CancellationToken.None));
+        Assert.False(await context.Set<ConsentGrant>().AnyAsync(
+            grant => grant.UserId == missingUserId,
+            CancellationToken.None));
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Failed_grant_cleanup_rolls_back_the_user_delete(bool _)
+    {
+        await InstallUpgradeAsync();
+
+        var userId = Guid.NewGuid();
+        var clientId = $"client-{Guid.NewGuid():N}";
+        var suffix = Guid.NewGuid().ToString("N");
+        var functionName = $"reject_consent_grant_delete_{suffix}";
+        var triggerName = $"trg_reject_consent_grant_delete_{suffix}";
+        await using var context = CreateContext();
+        await CreateUserAsync(context, userId);
+        await CreateStore(context).SaveGrantAsync(
+            userId,
+            clientId,
+            OidcScopes.OpenId,
+            null,
+            CancellationToken.None);
+
+        try
+        {
+            await context.Database.ExecuteSqlRawAsync($"""
+            CREATE FUNCTION nexusauth.{functionName}()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'forced consent grant delete failure';
+            END;
+            $$;
+
+            CREATE TRIGGER {triggerName}
+            BEFORE DELETE ON nexusauth.consent_grants
+            FOR EACH ROW
+            WHEN (OLD.user_id = '{userId:D}'::uuid)
+            EXECUTE FUNCTION nexusauth.{functionName}();
+            """, CancellationToken.None);
+
+            var users = new UserRepository(new TestUnitOfWork(context));
+            var user = await users.FindByIdAsync(userId, CancellationToken.None);
+            Assert.NotNull(user);
+            var exception = await Assert.ThrowsAsync<PostgresException>(() =>
+                users.DeleteAsync(user, CancellationToken.None));
+            Assert.Equal("P0001", exception.SqlState);
+        }
+        finally
+        {
+            await context.Database.ExecuteSqlRawAsync($"""
+                DROP TRIGGER IF EXISTS {triggerName}
+                    ON nexusauth.consent_grants;
+                DROP FUNCTION IF EXISTS nexusauth.{functionName}();
+                """, CancellationToken.None);
+        }
+
+        context.ChangeTracker.Clear();
+        Assert.True(await context.Users.AnyAsync(user => user.Id == userId, CancellationToken.None));
+        Assert.True(await context.Set<ConsentGrant>().AnyAsync(
+            grant => grant.UserId == userId,
+            CancellationToken.None));
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Concurrent_user_delete_and_grant_save_cannot_create_an_orphan(bool _)
+    {
+        await InstallUpgradeAsync();
+
+        var userId = Guid.NewGuid();
+        var clientId = $"client-{Guid.NewGuid():N}";
+        var lockKey = Random.Shared.Next(1, int.MaxValue);
+        var suffix = Guid.NewGuid().ToString("N");
+        var functionName = $"pause_consent_user_delete_{suffix}";
+        var triggerName = $"trg_pause_consent_user_delete_{suffix}";
+        var deleteApplicationName = $"consent-delete-{suffix}";
+        var saveApplicationName = $"consent-save-{suffix}";
+        await using var setupContext = CreateContext();
+        await CreateUserAsync(setupContext, userId);
+
+        await using var controlConnection = new NpgsqlConnection(ConnectionString());
+        await controlConnection.OpenAsync(CancellationToken.None);
+        await using (var lockCommand = new NpgsqlCommand(
+            "SELECT pg_advisory_lock(@lock_key);",
+            controlConnection))
+        {
+            lockCommand.Parameters.AddWithValue("lock_key", lockKey);
+            await lockCommand.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+
+        Task? deleteTask = null;
+        Task? saveTask = null;
+        try
+        {
+            await setupContext.Database.ExecuteSqlRawAsync($"""
+                CREATE FUNCTION nexusauth.{functionName}()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                    IF OLD.id = '{userId:D}'::uuid THEN
+                        PERFORM pg_advisory_lock({lockKey});
+                    END IF;
+                    RETURN OLD;
+                END;
+                $$;
+
+                CREATE TRIGGER {triggerName}
+                BEFORE DELETE ON nexusauth.users
+                FOR EACH ROW
+                EXECUTE FUNCTION nexusauth.{functionName}();
+                """, CancellationToken.None);
+
+            await using var deleteContext = CreateContext(deleteApplicationName);
+            var users = new UserRepository(new TestUnitOfWork(deleteContext));
+            var user = await users.FindByIdAsync(userId, CancellationToken.None);
+            Assert.NotNull(user);
+            deleteTask = users.DeleteAsync(user, CancellationToken.None);
+            await WaitForBackendLockWaitAsync(deleteApplicationName, CancellationToken.None);
+
+            await using var saveContext = CreateContext(saveApplicationName);
+            saveTask = CreateStore(saveContext).SaveGrantAsync(
+                userId,
+                clientId,
+                OidcScopes.OpenId,
+                null,
+                CancellationToken.None);
+            await WaitForBackendLockWaitAsync(saveApplicationName, CancellationToken.None);
+            Assert.False(saveTask.IsCompleted);
+
+            await using (var unlockCommand = new NpgsqlCommand(
+                "SELECT pg_advisory_unlock(@lock_key);",
+                controlConnection))
+            {
+                unlockCommand.Parameters.AddWithValue("lock_key", lockKey);
+                Assert.True(Assert.IsType<bool>(
+                    await unlockCommand.ExecuteScalarAsync(CancellationToken.None)));
+            }
+
+            await deleteTask.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => saveTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            await using var verificationContext = CreateContext();
+            Assert.False(await verificationContext.Users.AnyAsync(
+                value => value.Id == userId,
+                CancellationToken.None));
+            Assert.False(await verificationContext.Set<ConsentGrant>().AnyAsync(
+                grant => grant.UserId == userId,
+                CancellationToken.None));
+        }
+        finally
+        {
+            await using (var unlockCommand = new NpgsqlCommand(
+                "SELECT pg_advisory_unlock(@lock_key);",
+                controlConnection))
+            {
+                unlockCommand.Parameters.AddWithValue("lock_key", lockKey);
+                await unlockCommand.ExecuteScalarAsync(CancellationToken.None);
+            }
+
+            await WaitForTaskAsync(deleteTask);
+            await WaitForTaskAsync(saveTask);
+            await setupContext.Database.ExecuteSqlRawAsync($"""
+                DROP TRIGGER IF EXISTS {triggerName}
+                    ON nexusauth.users;
+                DROP FUNCTION IF EXISTS nexusauth.{functionName}();
+                """, CancellationToken.None);
+        }
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Consent_grant_user_constraint_migration_is_idempotent_and_preserves_orphans(bool _)
+    {
+        var database = await CreateIsolatedDatabaseAsync();
+        try
+        {
+            await using var connection = new NpgsqlConnection(database.ConnectionString);
+            await connection.OpenAsync(CancellationToken.None);
+            await ExecuteScriptAsync(connection, """
+                CREATE SCHEMA nexusauth;
+                CREATE TABLE nexusauth.users (
+                    id uuid NOT NULL,
+                    CONSTRAINT pk_users PRIMARY KEY (id)
+                );
+                CREATE TABLE nexusauth.consent_grants (
+                    id uuid NOT NULL,
+                    user_id uuid NOT NULL,
+                    client_id varchar(128) NOT NULL,
+                    scope_normalized varchar(512) NOT NULL,
+                    claims text,
+                    claims_match_key varchar(65) NOT NULL,
+                    created_at timestamptz NOT NULL,
+                    CONSTRAINT pk_consent_grants PRIMARY KEY (id)
+                );
+                """);
+
+            var retainedUserId = Guid.NewGuid();
+            var orphanUserId = Guid.NewGuid();
+            await InsertConsentGrantFixtureAsync(connection, retainedUserId, createUser: true);
+            await InsertConsentGrantFixtureAsync(connection, orphanUserId, createUser: false);
+            Assert.Equal(2, (await ReadGrantUserIdsAsync(connection)).Length);
+            await ExecuteScriptAsync(connection, """
+                ALTER TABLE nexusauth.consent_grants
+                    ADD CONSTRAINT fk_consent_grants_user
+                    FOREIGN KEY (user_id)
+                    REFERENCES nexusauth.users (id)
+                    ON DELETE CASCADE
+                    NOT VALID;
+                """);
+
+            var migrationPath = FindMigrationScript();
+            var migration = await File.ReadAllTextAsync(migrationPath, CancellationToken.None);
+            await ExecuteScriptAsync(connection, migration);
+            await ExecuteScriptAsync(connection, migration);
+
+            Assert.Equal(
+                new[] { retainedUserId, orphanUserId }.Order(),
+                await ReadGrantUserIdsAsync(connection));
+            Assert.Equal(0, await GetConsentGrantForeignKeyCountAsync(connection));
+        }
+        finally
+        {
+            await DropIsolatedDatabaseAsync(database);
+        }
+    }
+
     private static async Task InstallUpgradeAsync()
     {
+        await using (var setupConnection = new NpgsqlConnection(ConnectionString()))
+        {
+            await setupConnection.OpenAsync(CancellationToken.None);
+            await ExecuteScriptAsync(setupConnection, """
+                CREATE SCHEMA IF NOT EXISTS nexusauth;
+                CREATE TABLE IF NOT EXISTS nexusauth.users (
+                    id uuid NOT NULL,
+                    username varchar(100) NOT NULL,
+                    password_hash varchar(256) NOT NULL,
+                    nickname varchar(100) NOT NULL,
+                    gender smallint NOT NULL,
+                    is_active boolean NOT NULL,
+                    is_system_account boolean NOT NULL,
+                    failed_login_attempts integer NOT NULL,
+                    created_at timestamptz NOT NULL,
+                    updated_at timestamptz NOT NULL,
+                    CONSTRAINT pk_users PRIMARY KEY (id)
+                );
+                """);
+        }
+
         var scriptPath = FindUpgradeScript();
         var script = await File.ReadAllTextAsync(scriptPath, CancellationToken.None);
         await using var connection = new NpgsqlConnection(ConnectionString());
@@ -245,13 +556,188 @@ public sealed class ConsentStorePostgreSqlTests
         throw new FileNotFoundException("Could not locate consent-store-upgrade.sql.");
     }
 
+    private static string FindMigrationScript()
+    {
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory);
+             directory is not null;
+             directory = directory.Parent)
+        {
+            var candidate = Path.Combine(
+                directory.FullName,
+                "database",
+                "migrations",
+                "20261205_02_consent_grants_user_fk.sql");
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        throw new FileNotFoundException(
+            "Could not locate 20261205_02_consent_grants_user_fk.sql.");
+    }
+
+    private static async Task CreateUserAsync(AuthDbContext context, Guid userId)
+    {
+        await context.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO nexusauth.users
+                (id, username, password_hash, nickname, gender, is_active,
+                    is_system_account, failed_login_attempts, created_at, updated_at)
+            VALUES
+                ({userId}, {"consent-test-" + userId.ToString("N")}, 'fixture-not-used',
+                    'Consent test', 0, true, false, 0, now(), now())
+            ON CONFLICT (id) DO NOTHING;
+            """, CancellationToken.None);
+    }
+
+    private static async Task<int> GetConsentGrantForeignKeyCountAsync()
+    {
+        await using var connection = new NpgsqlConnection(ConnectionString());
+        await connection.OpenAsync(CancellationToken.None);
+        return await GetConsentGrantForeignKeyCountAsync(connection);
+    }
+
+    private static async Task<int> GetConsentGrantForeignKeyCountAsync(NpgsqlConnection connection)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT count(*)::integer
+            FROM pg_constraint
+            WHERE conname = 'fk_consent_grants_user'
+              AND conrelid = 'nexusauth.consent_grants'::regclass;
+            """, connection);
+        return Assert.IsType<int>(await command.ExecuteScalarAsync(CancellationToken.None));
+    }
+
+    private static async Task WaitForBackendLockWaitAsync(
+        string applicationName,
+        CancellationToken ct)
+    {
+        await using var connection = new NpgsqlConnection(ConnectionString());
+        await connection.OpenAsync(ct);
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_stat_activity
+                WHERE application_name = @application_name
+                  AND wait_event_type = 'Lock'
+            );
+            """, connection);
+        command.Parameters.AddWithValue("application_name", applicationName);
+        for (var attempt = 0; attempt < 200; attempt++)
+        {
+            if (Assert.IsType<bool>(await command.ExecuteScalarAsync(ct)))
+                return;
+            await Task.Delay(25, ct);
+        }
+
+        throw new TimeoutException(
+            $"PostgreSQL backend '{applicationName}' did not wait for a lock.");
+    }
+
+    private static async Task WaitForTaskAsync(Task? task)
+    {
+        if (task is null)
+            return;
+
+        try
+        {
+            await task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch
+        {
+            // Preserve the assertion that observed the original task failure.
+        }
+    }
+
+    private static async Task InsertConsentGrantFixtureAsync(
+        NpgsqlConnection connection,
+        Guid userId,
+        bool createUser)
+    {
+        if (createUser)
+        {
+            await using var user = new NpgsqlCommand("""
+                INSERT INTO nexusauth.users (id)
+                VALUES (@user_id);
+                """, connection);
+            user.Parameters.AddWithValue("user_id", userId);
+            await user.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+
+        await using var grant = new NpgsqlCommand("""
+            INSERT INTO nexusauth.consent_grants
+                (id, user_id, client_id, scope_normalized, claims, claims_match_key, created_at)
+            VALUES
+                (@id, @user_id, @client_id, 'openid', NULL, 'n', now());
+            """, connection);
+        grant.Parameters.AddWithValue("id", Guid.NewGuid());
+        grant.Parameters.AddWithValue("user_id", userId);
+        grant.Parameters.AddWithValue("client_id", $"client-{Guid.NewGuid():N}");
+        await grant.ExecuteNonQueryAsync(CancellationToken.None);
+    }
+
+    private static async Task<Guid[]> ReadGrantUserIdsAsync(NpgsqlConnection connection)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT user_id
+            FROM nexusauth.consent_grants
+            ORDER BY user_id;
+            """, connection);
+        await using var reader = await command.ExecuteReaderAsync(CancellationToken.None);
+        var userIds = new List<Guid>();
+        while (await reader.ReadAsync(CancellationToken.None))
+            userIds.Add(reader.GetGuid(0));
+        return userIds.ToArray();
+    }
+
+    private static async Task<(string Name, string ConnectionString)> CreateIsolatedDatabaseAsync()
+    {
+        var admin = new NpgsqlConnectionStringBuilder(ConnectionString());
+        admin.Pooling = false;
+        var databaseName = $"nexusauth_consent_fk_{Guid.NewGuid():N}";
+        await using var connection = new NpgsqlConnection(admin.ConnectionString);
+        await connection.OpenAsync(CancellationToken.None);
+        await using var command = new NpgsqlCommand($"CREATE DATABASE \"{databaseName}\";", connection);
+        await command.ExecuteNonQueryAsync(CancellationToken.None);
+
+        admin.Database = databaseName;
+        return (databaseName, admin.ConnectionString);
+    }
+
+    private static async Task DropIsolatedDatabaseAsync((string Name, string ConnectionString) database)
+    {
+        var admin = new NpgsqlConnectionStringBuilder(ConnectionString());
+        admin.Pooling = false;
+        await using var connection = new NpgsqlConnection(admin.ConnectionString);
+        await connection.OpenAsync(CancellationToken.None);
+        await using var command = new NpgsqlCommand(
+            $"DROP DATABASE IF EXISTS \"{database.Name}\" WITH (FORCE);",
+            connection);
+        await command.ExecuteNonQueryAsync(CancellationToken.None);
+    }
+
+    private static AuthDbContext CreateModelContext()
+    {
+        return new AuthDbContext(new DbContextOptionsBuilder<AuthDbContext>()
+            .UseNpgsql("Host=127.0.0.1;Database=model")
+            .Options);
+    }
+
     private static ConsentStore CreateStore(AuthDbContext context) =>
         new(new TestUnitOfWork(context));
 
-    private static AuthDbContext CreateContext()
+    private static AuthDbContext CreateContext(string? applicationName = null)
     {
+        var connectionString = ConnectionString();
+        if (applicationName is not null)
+        {
+            var settings = new NpgsqlConnectionStringBuilder(connectionString)
+            {
+                ApplicationName = applicationName,
+            };
+            connectionString = settings.ConnectionString;
+        }
+
         return new AuthDbContext(new DbContextOptionsBuilder<AuthDbContext>()
-            .UseNpgsql(ConnectionString())
+            .UseNpgsql(connectionString)
             .Options);
     }
 

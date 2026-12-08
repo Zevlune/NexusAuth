@@ -145,6 +145,20 @@ public class ApiResourceRepository : EfCoreAggregateRootRepository<ApiResource, 
 
         try
         {
+            // Association deletion revokes prior access-token grants even for
+            // legacy resources whose audience collides with an identity scope.
+            await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE nexusauth.oauth_clients
+                SET access_tokens_invalid_before = GREATEST(
+                    COALESCE(access_tokens_invalid_before, '-infinity'::timestamptz),
+                    clock_timestamp())
+                WHERE id IN (
+                    SELECT client_id
+                    FROM nexusauth.client_api_resources
+                    WHERE api_resource_id = {resource.Id}
+                );
+                """, ct);
+
             // Legacy resources may collide with identity scopes. Deleting their
             // associations must never revoke the clients' OIDC permissions.
             if (!OidcScopes.IsStandard(resource.Audience))
@@ -152,7 +166,10 @@ public class ApiResourceRepository : EfCoreAggregateRootRepository<ApiResource, 
                 // Also clear legacy clients whose audience has no join row.
                 await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
                     UPDATE nexusauth.oauth_clients
-                    SET allowed_scopes = allowed_scopes - {resource.Audience}
+                    SET allowed_scopes = allowed_scopes - {resource.Audience},
+                        access_tokens_invalid_before = GREATEST(
+                            COALESCE(access_tokens_invalid_before, '-infinity'::timestamptz),
+                            clock_timestamp())
                     WHERE allowed_scopes ? {resource.Audience};
                     """, ct);
             }

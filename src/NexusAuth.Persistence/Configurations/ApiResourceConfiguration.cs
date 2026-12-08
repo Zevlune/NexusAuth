@@ -44,6 +44,9 @@ public class ApiResourceConfiguration : IEntityTypeConfiguration<ApiResource>
             .HasColumnName("created_at")
             .IsRequired();
 
+        builder.Property(r => r.AccessTokensInvalidBefore)
+            .HasColumnName("access_tokens_invalid_before");
+
         // PostgreSQL's system xmin prevents a stale resource snapshot from
         // restoring an old audience or IsSystemManaged value.
         builder.Property<uint>("xmin")

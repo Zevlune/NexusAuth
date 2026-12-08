@@ -53,19 +53,25 @@ public class ClientApiResourceRepository(IUnitOfWork unitOfWork) : IClientApiRes
 
         await InTransactionAsync(async () =>
         {
+            var now = DateTimeOffset.UtcNow;
             var client = await FindClientAsync(association.ClientId, ct);
             var resource = await _dbContext.Set<ApiResource>()
                 .FirstOrDefaultAsync(value => value.Id == association.ApiResourceId, ct)
                 ?? throw new KeyNotFoundException($"Api resource with id {association.ApiResourceId} not found.");
             var exists = await _dbContext.Set<ClientApiResource>()
                 .AnyAsync(value => value.ClientId == association.ClientId && value.ApiResourceId == association.ApiResourceId, ct);
+            var scopeExists = client.AllowedScopes.Contains(resource.Audience, StringComparer.Ordinal);
 
             if (!exists)
                 _dbContext.Add(association);
 
-            if (!client.AllowedScopes.Contains(resource.Audience, StringComparer.Ordinal))
+            if (!scopeExists)
             {
                 client.Update(allowedScopes: [.. client.AllowedScopes, resource.Audience]);
+            }
+            else if (!exists)
+            {
+                client.InvalidateAccessTokens(now);
             }
         }, ct);
     }
@@ -90,6 +96,8 @@ public class ClientApiResourceRepository(IUnitOfWork unitOfWork) : IClientApiRes
                 .ToList();
             if (remainingScopes.Count != client.AllowedScopes.Count)
                 client.Update(allowedScopes: remainingScopes);
+            else if (entity is not null)
+                client.InvalidateAccessTokens(DateTimeOffset.UtcNow);
         }, ct);
     }
 
@@ -97,9 +105,12 @@ public class ClientApiResourceRepository(IUnitOfWork unitOfWork) : IClientApiRes
     {
         await InTransactionAsync(async () =>
         {
+            var client = await FindClientAsync(clientId, ct);
             await _dbContext.Set<ClientApiResource>()
                 .Where(x => x.ClientId == clientId)
                 .ExecuteDeleteAsync(ct);
+
+            client.InvalidateAccessTokens(DateTimeOffset.UtcNow);
         }, ct);
     }
 
@@ -117,13 +128,30 @@ public class ClientApiResourceRepository(IUnitOfWork unitOfWork) : IClientApiRes
                 return;
             }
 
+            // Removing an association is a permission withdrawal even when a
+            // legacy resource shares its audience with an identity scope.
+            await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE nexusauth.oauth_clients
+                SET access_tokens_invalid_before = GREATEST(
+                    COALESCE(access_tokens_invalid_before, '-infinity'::timestamptz),
+                    clock_timestamp())
+                WHERE id IN (
+                    SELECT client_id
+                    FROM nexusauth.client_api_resources
+                    WHERE api_resource_id = {apiResourceId}
+                );
+                """, ct);
+
             // Preserve identity scopes when removing a legacy resource collision.
             if (!OidcScopes.IsStandard(resource.Audience))
             {
                 // Also clear legacy clients whose audience has no join row.
                 await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
                     UPDATE nexusauth.oauth_clients
-                    SET allowed_scopes = allowed_scopes - {resource.Audience}
+                    SET allowed_scopes = allowed_scopes - {resource.Audience},
+                        access_tokens_invalid_before = GREATEST(
+                            COALESCE(access_tokens_invalid_before, '-infinity'::timestamptz),
+                            clock_timestamp())
                     WHERE allowed_scopes ? {resource.Audience};
                     """, ct);
             }

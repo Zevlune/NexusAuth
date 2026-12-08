@@ -10,6 +10,24 @@ Host 从 [`appsettings.json`](../src/NexusAuth.Host/appsettings.json) 读取 `Sm
 
 Host 的 SMTP 参数不使用 `NEXUSAUTH_SMTP_*` 或 `Smtp__*` 环境变量。配置写在本进程实际读取的 `appsettings.json` 或对应的 `appsettings.{环境}.json` 中；后者适合保存部署环境的值。
 
+### 数据库状态与升级
+
+邮箱验证码挑战、失败次数和一次性消费状态存储在 PostgreSQL，由使用同一数据库及 `nexusauth` schema 的实例共享。全新数据库使用 [`production-init.sql`](../production-init.sql)，其中已包含共享验证码挑战表。发送冷却按 `Smtp:VerificationCodeCooldownSeconds` 配置，默认 60 秒；每个 Host 进程对每个邮箱每小时最多发送 10 封。这些发送限流状态只存在于进程内存，节点间不共享，重启后清零。
+
+已有数据库必须在启动升级后的 Host 前先备份并核对连接目标，然后开启 `ON_ERROR_STOP=1` 执行 [`20261205_01_email_verification_state.sql`](../database/migrations/20261205_01_email_verification_state.sql)：
+
+```bash
+psql --host=127.0.0.1 --port=5432 --username=YOUR_DATABASE_USER \
+  --dbname=nexusauth --set=ON_ERROR_STOP=1 \
+  --file=database/migrations/20261205_01_email_verification_state.sql
+```
+
+该迁移是增量迁移，只新增验证码挑战表和相关索引，可重复执行。迁移不会创建或删除历史 `nexusauth.email_verification_rate_limits` 表；已有该表的数据库会保留其中数据，新版本不再读取、写入或清理该表。所有提供邮箱验证码服务的实例都必须升级并连接同一数据库及 `nexusauth` schema；切换期间不要混跑旧的进程内存验证码版本和新的数据库挑战版本。运行时数据库账号需要验证码挑战表的常规 DML 权限；执行迁移或初始化还需要在 `nexusauth` schema 中创建表和索引的权限。
+
+本次迁移不需要新增 SMTP 配置。现有验证码冷却、有效期配置和用户流程保持不变。多实例需要全局发送限流时，应在网关或专门的共享限流组件实施。
+
+周期清理随 Host 的 `DataRetention` 配置运行：默认每 5 分钟删除过期挑战。关闭 `DataRetention:Enabled` 会停止这项清理。历史邮箱限流表不会由新版本自动清理或删除。
+
 ## 2. 源码运行时的配置
 
 - 基础默认值放在 `appsettings.json`。
@@ -91,7 +109,7 @@ docker compose -f docker-compose.yml -f docker-compose.smtp.local.yml up -d db s
 2. 输入验证码、新密码，以及账号要求的 TOTP。
 3. 重置成功后重新登录；已有令牌和会话会被撤销。
 
-当前验证码为 6 位数字，按 `verify-email`、`reset-password`、`login` 区分用途。发送存在冷却和每小时发送上限，验证码最多允许 5 次错误校验；有效验证码在冷却结束后仍有效时不会重复发出。验证码状态保存在进程内存中，进程重启后失效，多实例部署需要考虑请求落到同一实例。
+当前验证码为 6 位数字，按 `verify-email`、`reset-password`、`login` 区分用途。验证码最多允许 5 次错误校验；有效验证码在冷却结束后仍有效时不会重复发出。验证码挑战、失败次数和一次性消费状态保存在 PostgreSQL，并由使用同一数据库及 `nexusauth` schema 的实例共享。发送冷却默认 60 秒，每个 Host 进程对每个邮箱每小时最多发送 10 封；节点间不共享，重启后清零。
 
 ## 5. 验证与排错
 
@@ -105,8 +123,8 @@ docker compose -f docker-compose.yml -f docker-compose.smtp.local.yml up -d db s
 | 修改配置后行为不变 | 检查 `ASPNETCORE_ENVIRONMENT`、配置文件名、容器挂载路径，并重启 Host 容器 |
 | 认证失败 | SMTP 服务是否开启；使用授权码；用户名是否为完整邮箱 |
 | TLS 连接失败 | 核对服务商要求的端口与 `Security`，避免混用 465 / StartTls |
-| 页面显示已发送但没有邮件 | 核对账号是否存在、启用且邮箱已验证；检查冷却、上限、SMTP 日志及收件箱 |
-| 验证码突然失效 | 检查有效期、用途、错误次数、进程重启及多实例请求分配 |
+| 页面显示已发送但没有邮件 | 核对账号是否存在、启用且邮箱已验证；检查当前 Host 进程的冷却、每小时 10 封上限、SMTP 日志及收件箱 |
+| 验证码意外失效 | 检查有效期、用途、错误次数、是否已被消费，以及所有实例是否已升级并连接同一数据库和 `nexusauth` schema |
 
 仓库包含不发送真实邮件的验证测试，可在根目录运行：
 

@@ -20,6 +20,12 @@ public class ApiResource : AggregateRootWithIdentity<Guid>
     public DateTimeOffset CreatedAt { get; private set; }
 
     /// <summary>
+    /// Access tokens issued at or before this instant are no longer valid.
+    /// Re-enabling the resource does not move this value backwards.
+    /// </summary>
+    public DateTimeOffset? AccessTokensInvalidBefore { get; private set; }
+
+    /// <summary>
     /// EF Core constructor
     /// </summary>
     private ApiResource(Guid id) : base(id)
@@ -67,7 +73,26 @@ public class ApiResource : AggregateRootWithIdentity<Guid>
             Description = description;
 
         if (isActive is { } nextIsActive)
+        {
+            if (IsActive && !nextIsActive)
+                InvalidateAccessTokens(DateTimeOffset.UtcNow);
+            else if (!IsActive && nextIsActive)
+                InvalidateAccessTokens(DateTimeOffset.UtcNow);
+
             IsActive = nextIsActive;
+        }
+    }
+
+    public void InvalidateAccessTokens(DateTimeOffset now)
+    {
+        var cutoffTicks = now.UtcTicks / 10 * 10;
+        if (AccessTokensInvalidBefore.HasValue
+            && cutoffTicks <= AccessTokensInvalidBefore.Value.UtcTicks)
+        {
+            cutoffTicks = AccessTokensInvalidBefore.Value.UtcTicks + 10;
+        }
+
+        AccessTokensInvalidBefore = new DateTimeOffset(cutoffTicks, TimeSpan.Zero);
     }
 
     private static void ValidateAudience(string audience)

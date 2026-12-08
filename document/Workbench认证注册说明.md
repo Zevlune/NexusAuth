@@ -19,7 +19,7 @@
 | 浏览器绑定、登录流程一次性消费、内存/Redis 存储 | Extension | `AddOpenIdConnectFlowState()`，SDK 自动注册 |
 | 多实例共享：Redis 连接、Data Protection 密钥环、跨实例刷新锁 | Extension | `Auth:Redis`、`Auth:DataProtection`、`Auth:TokenRefresh` |
 | 客户端 Basic 认证、元数据预热、端点地址检查 | Extension | `UseOpenIdConnectClientSecretBasic`、`AddOpenIdConnectMetadataWarmup`、`OpenIdConnectEndpointValidator` |
-| Bearer 用户禁用、会话撤销、token epoch、jti 黑名单 | Workbench | `WorkbenchJwtBearerEvents` 覆盖 SDK 的 `IsActiveAsync`，调用 `IUserTokenValidator` |
+| Bearer 用户禁用、会话撤销、token epoch、jti 黑名单、客户端/资源与当前授权状态 | Workbench | `WorkbenchJwtBearerEvents` 覆盖 SDK 的 `IsActiveAsync`，调用 `IUserTokenValidator` 和 `IAccessTokenGrantStateValidator` |
 | `/api/auth/me` 的管理员判定、Bootstrap 客户端登记、Security/Swagger 配置 | Workbench | `CurrentIdentityController`、`WorkbenchClientCredentialHostedService` |
 
 Extension 不依赖 `NexusAuth.Shared`、Workbench 或 Luck，也没有引入 `IdentityModel` / `Duende.IdentityModel` 客户端库。它直接扩展微软的认证和 HttpClient 注册方式。
@@ -44,7 +44,7 @@ Workbench 授权仍把管理访问策略同时设为默认策略和 fallback 策
 - 无头 API 客户端发送 `Authorization: Bearer <access_token>`。即使同一请求带有有效 Cookie，也只验证 Bearer；空头、错误方案或无效 token 都直接失败，不回退 Cookie。
 - Bearer issuer 是 `Auth:Authority`，audience 是 `Auth:Audience`，只接受 RS256 签名、带有效期且 `token_use=access_token` 的 access token。
 - Bearer 的 `client_id` 始终允许 `Auth:ClientId`；其他客户端 ID 必须列在 `Auth:AllowedBearerClientIds` 数组中。
-- 框架完成 issuer、audience、签名和时效校验后，SDK 的 `NexusAuthJwtBearerEvents` 检查 `token_use` 与客户端，`WorkbenchJwtBearerEvents` 再调用 `IUserTokenValidator` 检查用户禁用、会话撤销、token epoch 和 jti 黑名单。
+- 框架完成 issuer、audience、签名和时效校验后，SDK 的 `NexusAuthJwtBearerEvents` 检查 `token_use` 与客户端，`WorkbenchJwtBearerEvents` 再调用 `IUserTokenValidator` 检查用户禁用、会话撤销、token epoch 和 jti 黑名单，并调用 `IAccessTokenGrantStateValidator` 在线检查客户端/资源状态、当前 scope、关联、audience、实体创建时间与持久化失效截止点。删除后以相同自然键重建实体时，旧 access token 仍保持无效。
 - JWT Bearer 与 OIDC 登录使用同一个 `OpenIdConnectOptions.ConfigurationManager`，Discovery 与 JWKS 共用框架缓存。OIDC ID token 的 audience 是 `Auth:ClientId`，不能作为 Bearer access token。
 
 无头调用示例：

@@ -177,6 +177,7 @@ public sealed class WorkbenchClientAuthenticationTests
         services.AddScoped<IUserTokenValidator>(_ =>
             RecordingDispatchProxy.Create<IUserTokenValidator>((_, _) => false));
         services.AddWorkbenchAuthentication(CreateConfiguration());
+        services.AddTestAccessTokenGrantStateValidator();
         services.AddHttpClient(WorkbenchAuthenticationDefaults.BackchannelHttpClient)
             .ConfigurePrimaryHttpMessageHandler(() => handler);
         return services.BuildServiceProvider(new ServiceProviderOptions

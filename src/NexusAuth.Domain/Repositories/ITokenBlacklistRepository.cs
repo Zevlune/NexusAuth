@@ -11,4 +11,9 @@ public interface ITokenBlacklistRepository : IEntityRepository<TokenBlacklistEnt
     Task<bool> ExistsActiveAsync(string jti, DateTimeOffset now, CancellationToken ct = default);
 
     Task AddAsync(TokenBlacklistEntry entry, CancellationToken ct = default);
+
+    /// <summary>
+    /// Persists a blacklist entry, returning false when the jti already exists.
+    /// </summary>
+    Task<bool> TryAddAsync(TokenBlacklistEntry entry, CancellationToken ct = default);
 }

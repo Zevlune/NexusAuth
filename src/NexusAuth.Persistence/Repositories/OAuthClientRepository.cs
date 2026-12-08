@@ -16,6 +16,40 @@ public class OAuthClientRepository : EfCoreAggregateRootRepository<OAuthClient, 
         _unitOfWork = unitOfWork;
     }
 
+    public async Task<T> ExecuteInTransactionAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        var dbContext = _unitOfWork.GetLuckDbContext() as LuckDbContextBase
+            ?? throw new InvalidOperationException("Failed to resolve LuckDbContext.");
+        var transaction = dbContext.Database.CurrentTransaction;
+        var ownsTransaction = transaction is null;
+        if (ownsTransaction)
+            transaction = await dbContext.Database.BeginTransactionAsync(ct);
+
+        try
+        {
+            var result = await operation(ct);
+            if (ownsTransaction)
+                await transaction!.CommitAsync(ct);
+
+            return result;
+        }
+        catch
+        {
+            if (ownsTransaction)
+                await transaction!.RollbackAsync(CancellationToken.None);
+
+            throw;
+        }
+        finally
+        {
+            if (ownsTransaction)
+                await transaction!.DisposeAsync();
+        }
+    }
+
     public async Task<OAuthClient?> FindByClientIdAsync(string clientId, CancellationToken ct = default)
     {
         return await FindAll(c => c.ClientId == clientId)
@@ -46,11 +80,15 @@ public class OAuthClientRepository : EfCoreAggregateRootRepository<OAuthClient, 
 
         var dbContext = _unitOfWork.GetLuckDbContext() as LuckDbContextBase
             ?? throw new InvalidOperationException("Failed to resolve LuckDbContext.");
+        var client = await dbContext.Set<OAuthClient>()
+            .FirstOrDefaultAsync(item => item.Id == clientId, ct)
+            ?? throw new KeyNotFoundException($"Client with id {clientId} not found.");
         await dbContext.Set<OAuthClientSecret>()
             .Where(item => item.ClientId == clientId
                 && item.Type == OAuthClientSecret.TypeSharedSecret
                 && item.IsActive)
             .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.IsActive, false), ct);
+        client.InvalidateAccessTokens(DateTimeOffset.UtcNow);
         dbContext.Add(secret);
         await _unitOfWork.CommitAsync(ct);
     }

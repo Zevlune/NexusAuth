@@ -108,15 +108,27 @@ public class DeviceAuthorizationService(
                 clientAuthentication.ErrorCode ?? "invalid_client",
                 clientAuthentication.Error ?? "Invalid client.");
 
+        return await PollAuthenticatedAsync(clientAuthentication.Client!, deviceCode, ct);
+    }
+
+    public async Task<DeviceAuthorizationPollResult> PollAuthenticatedAsync(
+        NexusAuth.Domain.AggregateRoots.OAuthClients.OAuthClient client,
+        string deviceCode,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        if (!client.IsActive)
+            return DeviceAuthorizationPollResult.Failure("invalid_client", "Invalid client.");
+
         if (string.IsNullOrWhiteSpace(deviceCode))
             return DeviceAuthorizationPollResult.Failure("invalid_request", "device_code is required.");
 
-        var clientId = clientAuthentication.Client!.ClientId;
+        var clientId = client.ClientId;
         var policy = securityPolicyService.CheckClient(clientId);
         if (!policy.IsSuccess)
             return DeviceAuthorizationPollResult.Failure("access_denied", policy.Error ?? "Client denied.");
 
-        if (!clientAuthentication.Client.IsGrantTypeAllowed(OAuthGrantTypes.DeviceCode))
+        if (!client.IsGrantTypeAllowed(OAuthGrantTypes.DeviceCode))
             return DeviceAuthorizationPollResult.Failure("unauthorized_client", "Client is not allowed to use device_code grant type.");
 
         var deviceCodeHash = Domain.Entities.DeviceAuthorization.Hash(deviceCode);

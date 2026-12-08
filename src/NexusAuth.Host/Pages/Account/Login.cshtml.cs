@@ -444,7 +444,14 @@ public class LoginModel(
             await RecordLoginAsync(user.Id, false, "AuthenticationStateChanged");
             return await RestartLoginAsync(SignInInterruptedMessage);
         }
-        await RecordLoginAsync(user.Id, true, null);
+        try
+        {
+            await RecordLoginAsync(user.Id, true, null);
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Unable to persist successful login audit. UserId={UserId}", user.Id);
+        }
 
         if (!string.IsNullOrWhiteSpace(ReturnUrl) && Url.IsLocalUrl(ReturnUrl))
             return Redirect(ReturnUrl);

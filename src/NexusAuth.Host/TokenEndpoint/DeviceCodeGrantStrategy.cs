@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using NexusAuth.Shared.DependencyInjection;
 using NexusAuth.Shared.OAuth;
+using NexusAuth.Domain.Repositories;
 using static NexusAuth.Host.TokenEndpoint.TokenGrantHelper;
 
 namespace NexusAuth.Host.TokenEndpoint;
@@ -11,9 +12,10 @@ namespace NexusAuth.Host.TokenEndpoint;
 public class DeviceCodeGrantStrategy(
     IDeviceAuthorizationService deviceAuthorizationService,
     ITokenService tokenService,
-    IUserService userService,
+    IClientService clientService,
     ISecurityPolicyService securityPolicyService,
-    IOptions<JwtOptions> jwtOptions)
+    IOptions<JwtOptions> jwtOptions,
+    IGrantExchangeTransaction exchange)
     : ITokenGrantStrategy
 {
     public async Task<IActionResult> ExecuteAsync(TokenGrantContext context, CancellationToken ct)
@@ -30,55 +32,64 @@ public class DeviceCodeGrantStrategy(
         if (string.IsNullOrWhiteSpace(deviceCode))
             return new BadRequestObjectResult(new { error = "invalid_request", error_description = "device_code is required." });
 
-        var result = await deviceAuthorizationService.PollAsync(authentication, deviceCode, ct);
-        if (!result.IsSuccess)
+        // A JWT assertion is single-use even if issuing tokens later fails.
+        // Authenticate before the grant transaction so its replay record commits independently.
+        var clientAuthentication = await clientService.AuthenticateClientAsync(authentication, requireClientAuthentication: true, ct);
+        if (!clientAuthentication.IsSuccess || clientAuthentication.Client is null)
+            return InvalidClient(context.HttpContext);
+
+        return await exchange.ExecuteAsync<IActionResult>(async transactionCt =>
         {
-            if (result.ErrorCode == "invalid_client")
-                return InvalidClient(context.HttpContext);
+            var result = await deviceAuthorizationService.PollAuthenticatedAsync(clientAuthentication.Client, deviceCode, transactionCt);
+            if (!result.IsSuccess)
+            {
+                if (result.ErrorCode == "invalid_client")
+                    return (InvalidClient(context.HttpContext), true);
 
-            if (result.ErrorCode == "invalid_request")
-                return new BadRequestObjectResult(new { error = "invalid_request", error_description = result.Error });
+                if (result.ErrorCode == "invalid_request")
+                    return (new BadRequestObjectResult(new { error = "invalid_request", error_description = result.Error }), true);
 
-            if (result.ErrorCode is "unauthorized_client" or "access_denied")
-                return new BadRequestObjectResult(new { error = result.ErrorCode, error_description = result.Error });
+                if (result.ErrorCode is "unauthorized_client" or "access_denied")
+                    return (new BadRequestObjectResult(new { error = result.ErrorCode, error_description = result.Error }), true);
 
-            if (result.ErrorCode is "authorization_pending" or "slow_down" or "expired_token")
-                return new BadRequestObjectResult(new { error = result.ErrorCode, error_description = result.Error, interval = result.Interval > 0 ? (int?)result.Interval : null });
+                if (result.ErrorCode is "authorization_pending" or "slow_down" or "expired_token")
+                    return (new BadRequestObjectResult(new { error = result.ErrorCode, error_description = result.Error, interval = result.Interval > 0 ? (int?)result.Interval : null }), true);
 
-            return new BadRequestObjectResult(new { error = "invalid_grant", error_description = result.Error });
-        }
+                return (new BadRequestObjectResult(new { error = "invalid_grant", error_description = result.Error }), true);
+            }
 
-        var user = await userService.FindByIdAsync(result.UserId, ct);
-        if (user is not { IsActive: true } || !securityPolicyService.CheckUser(user).IsSuccess)
-            return new BadRequestObjectResult(new { error = "invalid_grant", error_description = "The user account is no longer active." });
+            var user = await exchange.LockUserAsync(result.UserId, transactionCt);
+            if (user is not { IsActive: true } || !securityPolicyService.CheckUser(user).IsSuccess)
+                return (new BadRequestObjectResult(new { error = "invalid_grant", error_description = "The user account is no longer active." }), false);
 
-        TokenIssueResult accessTokenResult;
-        string? refreshToken;
-        string? idToken = null;
-        try
-        {
-            accessTokenResult = await tokenService.IssueAccessTokenWithMetadataAsync(result.ClientId!, result.Scope!, null, result.UserId, null, ct);
-            refreshToken = ShouldIssueRefreshToken(result.Scope!)
-                ? await tokenService.IssueRefreshTokenAsync(result.ClientId!, result.UserId, result.Scope!, ct)
-                : null;
-            var includeIdToken = result.Scope!.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                .Contains(OidcScopes.OpenId, StringComparer.Ordinal);
-            if (includeIdToken)
-                idToken = await tokenService.IssueIdTokenAsync(result.ClientId!, result.UserId, null, accessTokenResult.AccessToken, ct: ct);
-        }
-        catch (TokenIssuanceException)
-        {
-            return TokenIssuanceFailed();
-        }
+            TokenIssueResult accessTokenResult;
+            string? refreshToken;
+            string? idToken = null;
+            try
+            {
+                accessTokenResult = await tokenService.IssueAccessTokenWithMetadataAsync(result.ClientId!, result.Scope!, null, result.UserId, null, transactionCt);
+                refreshToken = ShouldIssueRefreshToken(result.Scope!)
+                    ? await tokenService.IssueRefreshTokenAsync(result.ClientId!, result.UserId, result.Scope!, transactionCt)
+                    : null;
+                var includeIdToken = result.Scope!.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                    .Contains(OidcScopes.OpenId, StringComparer.Ordinal);
+                if (includeIdToken)
+                    idToken = await tokenService.IssueIdTokenAsync(result.ClientId!, result.UserId, null, accessTokenResult.AccessToken, ct: transactionCt);
+            }
+            catch (TokenIssuanceException)
+            {
+                return (TokenIssuanceFailed(), false);
+            }
 
-        return new OkObjectResult(new
-        {
-            access_token = accessTokenResult.AccessToken,
-            token_type = "Bearer",
-            refresh_token = refreshToken,
-            scope = result.Scope,
-            id_token = idToken,
-            expires_in = checked(jwtOptions.Value.AccessTokenLifetimeMinutes * 60),
-        });
+            return (new OkObjectResult(new
+            {
+                access_token = accessTokenResult.AccessToken,
+                token_type = "Bearer",
+                refresh_token = refreshToken,
+                scope = result.Scope,
+                id_token = idToken,
+                expires_in = checked(jwtOptions.Value.AccessTokenLifetimeMinutes * 60),
+            }), true);
+        }, ct);
     }
 }

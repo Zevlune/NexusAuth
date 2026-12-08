@@ -1,6 +1,5 @@
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -413,12 +412,13 @@ public sealed class AccountSecurityServiceTests
                 if (method.Name == nameof(ITotpService.ValidateAsync)) { TotpValidations++; return TotpValid; }
                 throw new NotSupportedException(method.Name);
             });
+            var store = new TestEmailVerificationCodeStore();
             var services = new ServiceCollection();
-            services.AddMemoryCache();
             services.AddSingleton<IEmailSender>(Sender);
+            services.AddSingleton<EmailSendRateLimiter>();
+            services.AddScoped<IEmailVerificationCodeStore>(_ => store);
             var provider = services.BuildServiceProvider();
             var codes = new EmailVerificationCodeService(
-                provider.GetRequiredService<IMemoryCache>(),
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 Options.Create(new SmtpOptions { Enabled = true }),
                 TimeProvider.System);

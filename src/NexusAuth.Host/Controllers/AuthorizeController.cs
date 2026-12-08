@@ -1,13 +1,14 @@
-using System.Globalization;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Extensions;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Extensions.Options;
 using NexusAuth.Application.Services;
+using NexusAuth.Domain.Entities;
 using NexusAuth.Domain.Repositories;
 using NexusAuth.Shared.OAuth;
 
@@ -21,24 +22,28 @@ public class AuthorizeController(
     IUserService? userService = null,
     ISecurityPolicyService? securityPolicyService = null,
     IOptions<JwtOptions>? jwtOptions = null,
-    IConsentStore? consentStore = null)
+    IConsentStore? consentStore = null,
+    IAuthorizationReauthenticationStore? reauthenticationStore = null,
+    IOptions<NexusAuthSecurityOptions>? securityOptions = null)
     : ControllerBase
 {
     /// <summary>
     /// 中文注释：强制重新认证（prompt=login / max_age 超时）时附加到 returnUrl 的内部参数。
-    /// 值是受 DataProtection 保护、带有效期的“要求重新认证的时间点”，登录回来后只要 auth_time
-    /// 不早于该时间点即视为已重新认证，避免 prompt=login / max_age=0 无限循环登录。
+    /// 值是服务端一次性事务的高熵标识；事务绑定授权请求与登录后的 SSO 会话。
     /// </summary>
     public const string ReauthenticationParameterName = "nexusauth_reauth";
     public const string ConsentParameterName = "nexusauth_consent";
 
-    private const string ReauthenticationProtectorPurpose = "NexusAuth.Authorize.Reauthentication.v1";
-    private static readonly TimeSpan ReauthenticationMarkerLifetime = TimeSpan.FromMinutes(10);
+    private const string ReauthenticationProtectorPurpose = "NexusAuth.Authorize.Reauthentication.v2";
+    private const string ReauthenticationCookieNamePrefix = "NexusAuth.Reauthentication.";
+    private const string ReauthenticationCookiePath = "/connect/authorize";
 
-    private readonly ITimeLimitedDataProtector _reauthenticationProtector =
+    private readonly IDataProtector _reauthenticationProtector =
         (dataProtectionProvider ?? new EphemeralDataProtectionProvider())
-            .CreateProtector(ReauthenticationProtectorPurpose)
-            .ToTimeLimitedDataProtector();
+            .CreateProtector(ReauthenticationProtectorPurpose);
+    private readonly CookieSecurePolicy _reauthenticationCookieSecurePolicy =
+        AppWebModule.ResolveCookieSecurePolicy(
+            (securityOptions ?? Options.Create(new NexusAuthSecurityOptions())).Value);
 
     /// <summary>
     /// OAuth2.0 Authorization Endpoint.
@@ -258,23 +263,50 @@ public class AuthorizeController(
             }
 
             // Not logged in — redirect to login page with returnUrl (must be relative for Url.IsLocalUrl)
-            // 中文注释：未登录时接下来的登录本身就是一次全新认证；带 prompt=login / max_age 的请求附上
-            // 重新认证标记，登录回来后不会再被要求登录第二次。
+            // 中文注释：未登录时接下来的登录本身就是一次全新认证；为当前授权事务创建一份
+            // 服务端一次性标记，登录回来后绑定新会话，避免 prompt=login / max_age 循环登录。
+            if (reauthenticationStore is null
+                && (promptValues.Contains(OidcPromptValues.Login, StringComparer.Ordinal) || maxAge.HasValue))
+            {
+                return AuthorizationError(
+                    "server_error",
+                    "Reauthentication is unavailable.");
+            }
+
             var returnUrl = promptValues.Contains(OidcPromptValues.Login, StringComparer.Ordinal) || maxAge.HasValue
-                ? BuildCurrentReturnUrl(CreateReauthenticationMarker())
+                ? BuildCurrentReturnUrl(await CreateReauthenticationMarkerAsync(ct))
                 : Request.GetEncodedPathAndQuery();
             return Redirect($"/account/login?returnUrl={Uri.EscapeDataString(returnUrl)}");
         }
 
         var authenticatedAt = GetAuthenticatedAt();
         var reauthenticationMarker = Request.Query[ReauthenticationParameterName].ToString();
-        var reauthenticated = IsReauthenticationSatisfied(reauthenticationMarker, authenticatedAt);
+        var reauthenticationRequestId = UnprotectReauthenticationMarker(reauthenticationMarker);
+        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        var sessionIdClaim = User.FindFirst("sid")?.Value;
+        var userId = Guid.TryParse(userIdClaim, out var parsedUserId) ? parsedUserId : (Guid?)null;
+        var sessionId = Guid.TryParse(sessionIdClaim, out var parsedSessionId) ? parsedSessionId : (Guid?)null;
+        var authorizationRequest = GetAuthorizationRequestFingerprint();
+        var browserBindingToken = TryGetReauthenticationBrowserBinding(reauthenticationRequestId);
+        var reauthenticated = reauthenticationStore is not null
+            && reauthenticationRequestId is not null
+            && authenticatedAt.HasValue
+            && userId.HasValue
+            && sessionId.HasValue
+            && browserBindingToken is not null
+            && await reauthenticationStore.TryBindSessionAsync(
+                reauthenticationRequestId,
+                authorizationRequest,
+                userId.Value,
+                sessionId.Value,
+                browserBindingToken,
+                ct);
 
         if (promptValues.Contains(OidcPromptValues.Login, StringComparer.Ordinal) && !reauthenticated)
         {
             // 中文注释：prompt=login 要求强制用户重新登录，即使当前已经有 Cookie 会话。
-            // 登录回来后携带受保护的重新认证标记，auth_time 晚于标记即放行，不会再次触发登录。
-            return await ForceReauthenticationAsync();
+            // 登录回来后携带绑定当前授权请求的一次性标记，且只允许同一 SSO 会话消费。
+            return await ForceReauthenticationAsync(ct);
         }
 
         if (maxAge.HasValue && !reauthenticated && !IsWithinMaxAge(authenticatedAt, maxAge.Value))
@@ -289,15 +321,14 @@ public class AuthorizeController(
                     state);
             }
 
-            return await ForceReauthenticationAsync();
+            return await ForceReauthenticationAsync(ct);
         }
 
         // User is authenticated — extract user ID from cookie claims
-        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-        if (string.IsNullOrWhiteSpace(userIdClaim) || !Guid.TryParse(userIdClaim, out var userId))
+        if (!userId.HasValue)
             return AuthorizationError("server_error", "Unable to identify the authenticated user.");
 
-        if (!await IsUserAllowedAsync(userId, ct))
+        if (!await IsUserAllowedAsync(userId.Value, ct))
         {
             // 中文注释：已有 Cookie 会话的用户也要满足当前的账号状态与安全策略（黑/白名单）。
             return AuthorizationError(
@@ -323,16 +354,16 @@ public class AuthorizeController(
             if (consentStore is null || Request.Query[ConsentParameterName].Count != 1)
                 return AuthorizationError(redirectUri, normalizedResponseMode, "invalid_request", "Invalid consent request.", state);
 
-            var pending = await consentStore.GetRequestAsync(consentId, userId, ct);
+            var pending = await consentStore.GetRequestAsync(consentId, userId.Value, ct);
             if (pending is null || !string.Equals(pending.Query, originalQuery, StringComparison.Ordinal))
                 return AuthorizationError(redirectUri, normalizedResponseMode, "invalid_request", "Invalid consent request.", state);
 
-            var approved = await consentStore.ConsumeApprovedRequestAsync(consentId, userId, ct);
+            var approved = await consentStore.ConsumeApprovedRequestAsync(consentId, userId.Value, ct);
             if (approved is null || !string.Equals(approved.Query, originalQuery, StringComparison.Ordinal))
                 return AuthorizationError(redirectUri, normalizedResponseMode, "invalid_request", "Consent has expired or was already used.", state);
 
             if (approved.Remember)
-                await consentStore.SaveGrantAsync(userId, clientId, scopeValidation.NormalizedScope!, claims, ct);
+                await consentStore.SaveGrantAsync(userId.Value, clientId, scopeValidation.NormalizedScope!, claims, ct);
         }
         else if (requiresConsent || forceConsent)
         {
@@ -340,23 +371,51 @@ public class AuthorizeController(
                 return AuthorizationError(redirectUri, normalizedResponseMode, "server_error", "Consent is unavailable.", state);
 
             var previouslyGranted = !forceConsent && await consentStore.HasGrantAsync(
-                userId, clientId, scopeValidation.NormalizedScope!, claims, ct);
+                userId.Value, clientId, scopeValidation.NormalizedScope!, claims, ct);
             if (!previouslyGranted)
             {
                 if (promptValues.Contains(OidcPromptValues.None, StringComparer.Ordinal))
                     return AuthorizationError(redirectUri, normalizedResponseMode, "consent_required", "User consent is required.", state);
 
-                var requestId = await consentStore.CreateRequestAsync(userId, originalQuery, ct);
+                var requestId = await consentStore.CreateRequestAsync(userId.Value, originalQuery, ct);
                 return Redirect(Microsoft.AspNetCore.WebUtilities.QueryHelpers.AddQueryString("/consent", "id", requestId));
             }
         }
+
+        if (reauthenticated
+            && (reauthenticationStore is null
+                || sessionId is null
+                || reauthenticationRequestId is null
+                || !await reauthenticationStore.ConsumeAsync(
+                    reauthenticationRequestId,
+                    authorizationRequest,
+                    userId.Value,
+                    sessionId.Value,
+                    browserBindingToken!,
+                    ct)))
+        {
+            if (promptValues.Contains(OidcPromptValues.None, StringComparer.Ordinal))
+            {
+                return AuthorizationError(
+                    redirectUri,
+                    normalizedResponseMode,
+                    "login_required",
+                    "Reauthentication has expired or was already used.",
+                    state);
+            }
+
+            return await ForceReauthenticationAsync(ct);
+        }
+
+        if (reauthenticated)
+            ClearReauthenticationCookie(reauthenticationRequestId!);
 
         // Generate authorization code
         string code;
         try
         {
             code = await authorizationService.GenerateCodeAsync(
-                userId,
+                userId.Value,
                 clientId,
                 redirectUri,
                 scopeValidation.NormalizedScope!,
@@ -412,37 +471,121 @@ public class AuthorizeController(
         return elapsedSeconds <= maxAge;
     }
 
-    private bool IsReauthenticationSatisfied(string? marker, DateTimeOffset? authenticatedAt)
+    private async Task<IActionResult> ForceReauthenticationAsync(CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(marker) || !authenticatedAt.HasValue)
-            return false;
+        if (reauthenticationStore is null)
+            return AuthorizationError("server_error", "Reauthentication is unavailable.");
 
-        try
-        {
-            var payload = _reauthenticationProtector.Unprotect(marker);
-            return long.TryParse(payload, NumberStyles.Integer, CultureInfo.InvariantCulture, out var requiredAfter)
-                && authenticatedAt.Value.ToUnixTimeSeconds() >= requiredAfter;
-        }
-        catch (CryptographicException)
-        {
-            // 中文注释：被篡改或已过期的标记一律视为未重新认证。
-            return false;
-        }
-    }
-
-    private async Task<IActionResult> ForceReauthenticationAsync()
-    {
+        var marker = await CreateReauthenticationMarkerAsync(ct);
         await HttpContext.SignOutAsync(AppWebModule.AuthenticationScheme);
 
-        var returnUrl = BuildCurrentReturnUrl(CreateReauthenticationMarker());
+        var returnUrl = BuildCurrentReturnUrl(marker);
         return Redirect($"/account/login?returnUrl={Uri.EscapeDataString(returnUrl)}");
     }
 
-    private string CreateReauthenticationMarker()
+    private async Task<string> CreateReauthenticationMarkerAsync(CancellationToken ct)
     {
-        return _reauthenticationProtector.Protect(
-            DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture),
-            ReauthenticationMarkerLifetime);
+        if (reauthenticationStore is null)
+            throw new InvalidOperationException("Reauthentication persistence is unavailable.");
+
+        var creation = await reauthenticationStore.CreateRequestAsync(
+            GetAuthorizationRequestFingerprint(),
+            ct);
+        SetReauthenticationCookie(
+            creation.RawRequestId,
+            creation.RawBrowserBindingToken);
+        return _reauthenticationProtector.Protect(creation.RawRequestId);
+    }
+
+    private string? UnprotectReauthenticationMarker(string marker)
+    {
+        if (string.IsNullOrWhiteSpace(marker))
+            return null;
+
+        try
+        {
+            return _reauthenticationProtector.Unprotect(marker);
+        }
+        catch (CryptographicException)
+        {
+            return null;
+        }
+    }
+
+    private string? TryGetReauthenticationBrowserBinding(string? requestId)
+    {
+        if (requestId is null
+            || !Request.Cookies.TryGetValue(
+                BuildReauthenticationCookieName(requestId),
+                out var protectedBinding))
+        {
+            return null;
+        }
+
+        try
+        {
+            var payload = _reauthenticationProtector.Unprotect(protectedBinding);
+            var separator = payload.IndexOf('.', StringComparison.Ordinal);
+            return separator > 0
+                && separator < payload.Length - 1
+                && string.Equals(payload[..separator], requestId, StringComparison.Ordinal)
+                    ? payload[(separator + 1)..]
+                    : null;
+        }
+        catch (CryptographicException)
+        {
+            return null;
+        }
+    }
+
+    private void SetReauthenticationCookie(string requestId, string browserBindingToken)
+    {
+        Response.Cookies.Append(
+            BuildReauthenticationCookieName(requestId),
+            _reauthenticationProtector.Protect($"{requestId}.{browserBindingToken}"),
+            CreateReauthenticationCookieOptions());
+    }
+
+    private void ClearReauthenticationCookie(string requestId)
+    {
+        Response.Cookies.Delete(
+            BuildReauthenticationCookieName(requestId),
+            CreateReauthenticationCookieOptions());
+    }
+
+    private static string BuildReauthenticationCookieName(string requestId) =>
+        ReauthenticationCookieNamePrefix
+        + AuthorizationReauthenticationRequest.HashIdentifier(requestId);
+
+    private CookieOptions CreateReauthenticationCookieOptions() =>
+        new()
+        {
+            HttpOnly = true,
+            IsEssential = true,
+            MaxAge = AuthorizationReauthenticationRequest.Lifetime,
+            Path = ReauthenticationCookiePath,
+            SameSite = SameSiteMode.Lax,
+            Secure = _reauthenticationCookieSecurePolicy == CookieSecurePolicy.Always
+                || (_reauthenticationCookieSecurePolicy == CookieSecurePolicy.SameAsRequest && Request.IsHttps),
+        };
+
+    /// <summary>
+    /// Canonicalize the client-controlled authorization parameters. Internal
+    /// hand-off parameters are excluded because consent and login append them
+    /// without changing the authorization transaction.
+    /// </summary>
+    private string GetAuthorizationRequestFingerprint()
+    {
+        var parameters = Request.Query
+            .Where(pair => !string.Equals(pair.Key, ReauthenticationParameterName, StringComparison.Ordinal)
+                && !string.Equals(pair.Key, ConsentParameterName, StringComparison.Ordinal))
+            .SelectMany(pair => pair.Value.Select(value =>
+                new KeyValuePair<string, string?>(pair.Key, value)))
+            .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+            .ThenBy(pair => pair.Value, StringComparer.Ordinal)
+            .ToArray();
+
+        return QueryString.Create(parameters).Value ?? string.Empty;
     }
 
     /// <summary>

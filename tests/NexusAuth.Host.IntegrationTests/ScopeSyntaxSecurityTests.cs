@@ -80,6 +80,9 @@ public sealed class ScopeSyntaxSecurityTests
                 allowedScopes: OidcScopes.All);
             var clients = HardeningProxy.Create<IOAuthClientRepository>((method, args) =>
             {
+                if (method.Name == nameof(IOAuthClientRepository.ExecuteInTransactionAsync))
+                    return HardeningProxy.InvokeTransactionCallback(args);
+
                 if (method.Name != nameof(IOAuthClientRepository.FindByClientIdAsync)
                     || (string)args![0]! != ClientId)
                 {

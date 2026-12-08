@@ -7,6 +7,10 @@ namespace NexusAuth.Domain.Repositories;
 
 public interface IOAuthClientRepository : IAggregateRootRepository<OAuthClient, Guid>, IScopedDependency
 {
+    Task<T> ExecuteInTransactionAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken ct = default);
+
     Task<OAuthClient?> FindByClientIdAsync(string clientId, CancellationToken ct = default);
 
     Task AddAsync(OAuthClient client, CancellationToken ct = default);

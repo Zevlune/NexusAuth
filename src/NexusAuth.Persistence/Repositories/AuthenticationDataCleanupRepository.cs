@@ -91,6 +91,18 @@ public sealed class AuthenticationDataCleanupRepository(IUnitOfWork unitOfWork)
             batchSize,
             maxBatchesPerType,
             ct);
+        var authorizationReauthenticationRequests = await DeleteInBatchesAsync(
+            _dbContext.Set<AuthorizationReauthenticationRequest>()
+                .Where(item => item.ExpiresAt <= expiredAtOrBefore)
+                .OrderBy(item => item.ExpiresAt),
+            batchSize,
+            maxBatchesPerType,
+            ct);
+        var emailVerificationChallenges = await DeleteExpiredEmailVerificationChallengesAsync(
+            now,
+            batchSize,
+            maxBatchesPerType,
+            ct);
 
         return new AuthenticationDataCleanupResult(
             authorizationCodes,
@@ -100,7 +112,9 @@ public sealed class AuthenticationDataCleanupRepository(IUnitOfWork unitOfWork)
             webAuthnChallenges,
             ssoSessions,
             loginAuditLogs,
-            consentRequests);
+            consentRequests,
+            authorizationReauthenticationRequests,
+            emailVerificationChallenges);
     }
 
     private static async Task<int> DeleteInBatchesAsync<TEntity>(
@@ -114,6 +128,37 @@ public sealed class AuthenticationDataCleanupRepository(IUnitOfWork unitOfWork)
         for (var batch = 0; batch < maxBatches; batch++)
         {
             var deleted = await query.Take(batchSize).ExecuteDeleteAsync(ct);
+            total += deleted;
+            if (deleted < batchSize)
+                break;
+        }
+
+        return total;
+    }
+
+    private async Task<int> DeleteExpiredEmailVerificationChallengesAsync(
+        DateTimeOffset now,
+        int batchSize,
+        int maxBatches,
+        CancellationToken ct)
+    {
+        var total = 0;
+        for (var batch = 0; batch < maxBatches; batch++)
+        {
+            var deleted = await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                WITH candidates AS (
+                    SELECT challenge_key
+                    FROM nexusauth.email_verification_challenges
+                    WHERE expires_at <= {now}
+                    ORDER BY expires_at
+                    LIMIT {batchSize}
+                    FOR UPDATE SKIP LOCKED
+                )
+                DELETE FROM nexusauth.email_verification_challenges AS challenge
+                USING candidates
+                WHERE challenge.challenge_key = candidates.challenge_key
+                  AND challenge.expires_at <= {now};
+                """, ct);
             total += deleted;
             if (deleted < batchSize)
                 break;

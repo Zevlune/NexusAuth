@@ -141,6 +141,7 @@ public sealed class ManagedResourceProtectionTests
         {
             var clients = HardeningProxy.Create<IOAuthClientRepository>((method, args) => method.Name switch
             {
+                nameof(IOAuthClientRepository.ExecuteInTransactionAsync) => HardeningProxy.InvokeTransactionCallback(args),
                 nameof(IOAuthClientRepository.GetByIdAsync) when (Guid)args![0]! == client.Id => client,
                 nameof(IOAuthClientRepository.UpdateAsync) => Record("client.update"),
                 nameof(IOAuthClientRepository.DeleteAsync) => Record("client.delete"),

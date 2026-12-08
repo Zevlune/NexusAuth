@@ -95,6 +95,9 @@ public class OAuthClientConfiguration : IEntityTypeConfiguration<OAuthClient>
             .HasColumnName("created_at")
             .IsRequired();
 
+        builder.Property(c => c.AccessTokensInvalidBefore)
+            .HasColumnName("access_tokens_invalid_before");
+
         // PostgreSQL's system xmin prevents a stale client snapshot from
         // restoring an old AllowedScopes or IsSystemManaged value.
         builder.Property<uint>("xmin")

@@ -252,7 +252,7 @@ public sealed class UserManagementServiceTests
     }
 
     [Fact]
-    public async Task DeleteAsync_disables_and_cuts_off_tokens_before_revoking_and_deleting()
+    public async Task DeleteAsync_revokes_tokens_and_sessions_before_deleting()
     {
         var user = User.Create("active", "pw-for-fixture", "Active");
         var harness = new Harness();
@@ -263,7 +263,13 @@ public sealed class UserManagementServiceTests
         Assert.False(user.IsActive);
         Assert.NotNull(user.TokenInvalidBefore);
         Assert.Equal(
-            new[] { "users:UpdateAsync", "refresh:RevokeAllForUserAsync", "sessions:RevokeAllForUserAsync", "users:DeleteAsync" },
+            new[]
+            {
+                "users:UpdateAsync",
+                "refresh:RevokeAllForUserAsync",
+                "sessions:RevokeAllForUserAsync",
+                "users:DeleteAsync",
+            },
             harness.MutationOrder());
         Assert.Contains(harness.Calls, call => call.Source == "users" && call.Method.Name == nameof(IUserRepository.DeleteAsync));
     }

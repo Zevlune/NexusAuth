@@ -45,16 +45,14 @@ internal abstract class ClientJwtAuthenticationStrategy(
         }
 
         var replayKey = BuildClientAssertionReplayKey(client.ClientId, assertionValidation.Jti);
-        if (await tokenBlacklistRepository.ExistsActiveAsync(replayKey, DateTimeOffset.UtcNow, ct))
+        var marker = TokenBlacklistEntry.Create(
+            replayKey, "client_assertion", client.ClientId, assertionValidation.ExpiresAt.Value);
+        if (!await tokenBlacklistRepository.TryAddAsync(marker, ct))
         {
             return ClientAuthenticationStrategyResult.Failure(
                 "AssertionReplay",
                 "client_assertion has already been used.");
         }
-
-        await tokenBlacklistRepository.AddAsync(
-            TokenBlacklistEntry.Create(replayKey, "client_assertion", client.ClientId, assertionValidation.ExpiresAt.Value),
-            ct);
 
         return ClientAuthenticationStrategyResult.Success(SuccessAuditReason);
     }

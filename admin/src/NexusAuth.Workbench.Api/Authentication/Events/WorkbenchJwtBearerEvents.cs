@@ -8,9 +8,14 @@ namespace NexusAuth.Workbench.Api.Authentication.Events;
 /// <summary>在 SDK 的 Access Token 与客户端校验之后，追加 Workbench 的用户撤销状态检查。</summary>
 public sealed class WorkbenchJwtBearerEvents(
     IOptions<NexusAuthClientOptions> clientOptions,
-    IUserTokenValidator tokenValidator) : NexusAuthJwtBearerEvents(clientOptions)
+    IUserTokenValidator tokenValidator,
+    IAccessTokenGrantStateValidator grantStateValidator) : NexusAuthJwtBearerEvents(clientOptions)
 {
-    // JWT 尚未过期也要检查用户禁用、会话撤销、token_epoch 和 jti 黑名单。
-    protected override Task<bool> IsActiveAsync(TokenValidatedContext context) =>
-        tokenValidator.IsActiveAsync(context.Principal!, context.HttpContext.RequestAborted);
+    // JWT 尚未过期也要检查用户、客户端、资源和当前授权状态的持久化撤销结果。
+    protected override async Task<bool> IsActiveAsync(TokenValidatedContext context)
+    {
+        var ct = context.HttpContext.RequestAborted;
+        return await tokenValidator.IsActiveAsync(context.Principal!, ct)
+            && await grantStateValidator.IsActiveAsync(context.Principal!, ct);
+    }
 }

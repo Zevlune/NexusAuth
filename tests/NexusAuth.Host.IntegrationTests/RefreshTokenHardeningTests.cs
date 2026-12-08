@@ -46,6 +46,27 @@ public sealed class RefreshTokenHardeningTests : IClassFixture<RefreshTokenHarde
     }
 
     [Fact]
+    public async Task Concurrent_refresh_uses_revoke_the_descendant_from_the_winning_use()
+    {
+        using var harness = new InMemoryTokenServiceHarness();
+        harness.Add(user);
+        var original = await harness.Service.IssueRefreshTokenAsync("web-app", user.Id, RefreshScope);
+
+        harness.HoldNextRefreshTokenLookups(2);
+        var first = harness.Service.RefreshAsync(original, "web-app");
+        var second = harness.Service.RefreshAsync(original, "web-app");
+        await harness.WaitForHeldRefreshTokenLookupsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        harness.ReleaseHeldRefreshTokenLookups();
+
+        var results = await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
+        var successful = Assert.Single(results, result => result.IsSuccess);
+
+        Assert.Single(results, result => !result.IsSuccess);
+        Assert.Equal(1, harness.FamilyRevocations);
+        Assert.True(harness.IsRefreshTokenRevoked(successful.RefreshToken!));
+    }
+
+    [Fact]
     public async Task Presenting_an_explicitly_revoked_refresh_token_does_not_revoke_other_sessions()
     {
         using var harness = new InMemoryTokenServiceHarness();

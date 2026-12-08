@@ -2,6 +2,8 @@
 -- Apply with:
 --   psql "$NEXUSAUTH_CONNECTION_STRING" -v ON_ERROR_STOP=1 -f consent-store-upgrade.sql
 
+BEGIN;
+
 CREATE SCHEMA IF NOT EXISTS nexusauth;
 
 CREATE TABLE IF NOT EXISTS nexusauth.consent_requests (
@@ -64,3 +66,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS ix_consent_grants_identity
         (user_id, client_id, scope_normalized, claims_match_key);
 CREATE INDEX IF NOT EXISTS ix_consent_grants_user_client
     ON nexusauth.consent_grants (user_id, client_id);
+
+-- Consent grants are historical records and intentionally do not reference
+-- nexusauth.users. Remove the constraint if an earlier deployment added it;
+-- this preserves every existing grant, including rows without a current user.
+ALTER TABLE IF EXISTS nexusauth.consent_grants
+    DROP CONSTRAINT IF EXISTS fk_consent_grants_user;
+
+COMMIT;
