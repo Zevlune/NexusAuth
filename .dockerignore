@@ -21,3 +21,12 @@ logs/
 *.log
 deploy/direct/*.env
 deploy/direct/signing/
+
+# Local session data and machine-specific secrets must never enter build context.
+**/.claude/
+**/appsettings.Production.json
+**/appsettings.Local.json
+**/appsettings.*.local.json
+**/*.private.appsettings.json
+**/*.local.appsettings.json
+**/deploy/direct/workbench.appsettings.json
