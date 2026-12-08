@@ -25,6 +25,7 @@ public sealed class WorkbenchAuthenticationOptionsTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddWorkbenchAuthentication(configuration);
+        services.AddTestAccessTokenGrantStateValidator();
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
 
         Assert.Null(provider.GetService<NexusAuthClientOptions>());
@@ -53,6 +54,7 @@ public sealed class WorkbenchAuthenticationOptionsTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddWorkbenchAuthentication(Configuration(new Dictionary<string, string?> { [key] = value }));
+        services.AddTestAccessTokenGrantStateValidator();
         using var provider = services.BuildServiceProvider();
 
         var exception = Assert.Throws<OptionsValidationException>(() =>

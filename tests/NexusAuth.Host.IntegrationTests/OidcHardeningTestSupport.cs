@@ -33,6 +33,13 @@ public class HardeningProxy : DispatchProxy
         return proxy;
     }
 
+    public static object? InvokeTransactionCallback(object?[]? args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        dynamic operation = args[0] ?? throw new ArgumentNullException(nameof(args));
+        return operation((CancellationToken)args[1]!);
+    }
+
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
     {
         ArgumentNullException.ThrowIfNull(targetMethod);
@@ -112,6 +119,15 @@ public sealed class HardeningSigningCredentialsProvider(SecurityKey signingKey) 
     public object GetJwk() => new { kid = KeyId };
 }
 
+public static class TestAccessTokenGrantStateValidator
+{
+    public static IAccessTokenGrantStateValidator Active() =>
+        HardeningProxy.Create<IAccessTokenGrantStateValidator>((_, _) => true);
+
+    public static IAccessTokenGrantStateValidator Inactive() =>
+        HardeningProxy.Create<IAccessTokenGrantStateValidator>((_, _) => false);
+}
+
 /// <summary>
 /// A real <see cref="TokenService"/> backed by in-memory repositories.
 /// </summary>
@@ -125,6 +141,10 @@ public sealed class InMemoryTokenServiceHarness : IDisposable
     private readonly Dictionary<string, TokenBlacklistEntry> blacklist = new(StringComparer.Ordinal);
     private readonly List<ApiResource> resources = [];
     private readonly HashSet<string> unavailableClientScopes = new(StringComparer.Ordinal);
+    private readonly object stateLock = new();
+    private TaskCompletionSource<bool>? heldTokenLookups;
+    private TaskCompletionSource<bool>? tokenLookupGate;
+    private int tokenLookupsToHold;
     private bool clientIsActive = true;
 
     public InMemoryTokenServiceHarness(TestSecurityPolicy? policy = null)
@@ -135,54 +155,88 @@ public sealed class InMemoryTokenServiceHarness : IDisposable
             method.Name == nameof(IUserRepository.FindByIdAsync) ? users.GetValueOrDefault((Guid)args![0]!) : null);
         var blacklistRepository = HardeningProxy.Create<ITokenBlacklistRepository>((method, args) =>
         {
-            switch (method.Name)
+            lock (stateLock)
             {
-                case nameof(ITokenBlacklistRepository.AddAsync):
-                    var entry = (TokenBlacklistEntry)args![0]!;
-                    blacklist[entry.Jti] = entry;
-                    return null;
-                case nameof(ITokenBlacklistRepository.FindByJtiAsync):
-                    return blacklist.GetValueOrDefault((string)args![0]!);
-                case nameof(ITokenBlacklistRepository.ExistsActiveAsync):
-                    return blacklist.TryGetValue((string)args![0]!, out var existing)
-                        && existing.ExpiresAt > (DateTimeOffset)args[1]!;
-                default:
-                    return null;
+                switch (method.Name)
+                {
+                    case nameof(ITokenBlacklistRepository.AddAsync):
+                        var entry = (TokenBlacklistEntry)args![0]!;
+                        blacklist[entry.Jti] = entry;
+                        return null;
+                    case nameof(ITokenBlacklistRepository.TryAddAsync):
+                        var added = (TokenBlacklistEntry)args![0]!;
+                        return blacklist.TryAdd(added.Jti, added);
+                    case nameof(ITokenBlacklistRepository.FindByJtiAsync):
+                        return blacklist.GetValueOrDefault((string)args![0]!);
+                    case nameof(ITokenBlacklistRepository.ExistsActiveAsync):
+                        return blacklist.TryGetValue((string)args![0]!, out var existing)
+                            && existing.ExpiresAt > (DateTimeOffset)args[1]!;
+                    default:
+                        return null;
+                }
             }
         });
         var refreshTokenRepository = HardeningProxy.Create<IRefreshTokenRepository>((method, args) =>
         {
-            switch (method.Name)
+            Task<RefreshToken?>? heldLookup = null;
+            lock (stateLock)
             {
-                case nameof(IRefreshTokenRepository.AddAsync):
-                    var added = (RefreshToken)args![0]!;
-                    refreshTokensByHash[added.TokenHash] = added;
-                    return null;
-                case nameof(IRefreshTokenRepository.FindByTokenAsync):
-                    return refreshTokensByHash.GetValueOrDefault(RefreshToken.Hash((string)args![0]!));
-                case nameof(IRefreshTokenRepository.RevokeAsync):
-                    refreshTokensByHash.Values.FirstOrDefault(token => token.Id == (Guid)args![0]!)?.Revoke();
-                    return null;
-                case nameof(IRefreshTokenRepository.RevokeAllForUserAsync):
-                    foreach (var token in refreshTokensByHash.Values.Where(token => token.UserId == (Guid)args![0]!))
-                        token.Revoke();
-                    return null;
-                case nameof(IRefreshTokenRepository.RevokeAllForUserAndClientAsync):
-                    var family = refreshTokensByHash.Values
-                        .Where(token => token.UserId == (Guid)args![0]! && token.ClientId == (string)args[1]! && !token.IsRevoked)
-                        .ToList();
-                    family.ForEach(token => token.Revoke());
-                    FamilyRevocations++;
-                    return family.Count;
-                case nameof(IRefreshTokenRepository.RotateAsync):
-                    if (!refreshTokensByHash.TryGetValue((string)args![0]!, out var rotating) || rotating.IsRevoked)
+                switch (method.Name)
+                {
+                    case nameof(IRefreshTokenRepository.AddAsync):
+                        var added = (RefreshToken)args![0]!;
+                        refreshTokensByHash[added.TokenHash] = Snapshot(added);
                         return null;
-                    rotating.Revoke();
-                    var replacement = (RefreshToken)args[2]!;
-                    refreshTokensByHash[replacement.TokenHash] = replacement;
-                    return replacement;
-                default:
-                    return null;
+                    case nameof(IRefreshTokenRepository.FindByTokenAsync):
+                    case nameof(IRefreshTokenRepository.FindByTokenHashAsync):
+                        var tokenHash = method.Name == nameof(IRefreshTokenRepository.FindByTokenAsync)
+                            ? RefreshToken.Hash((string)args![0]!)
+                            : (string)args![0]!;
+                        var found = refreshTokensByHash.TryGetValue(tokenHash, out var storedToken)
+                            ? Snapshot(storedToken)
+                            : null;
+                        if (tokenLookupsToHold > 0)
+                        {
+                            tokenLookupsToHold--;
+                            if (tokenLookupsToHold == 0)
+                                heldTokenLookups?.TrySetResult(true);
+                            heldLookup = AwaitHeldLookupAsync(tokenLookupGate!.Task, found);
+                        }
+                        return heldLookup ?? Task.FromResult(found);
+                    case nameof(IRefreshTokenRepository.RevokeAsync):
+                        refreshTokensByHash.Values.FirstOrDefault(token => token.Id == (Guid)args![0]!)?.Revoke();
+                        return null;
+                    case nameof(IRefreshTokenRepository.RevokeAllForUserAsync):
+                        foreach (var token in refreshTokensByHash.Values.Where(token => token.UserId == (Guid)args![0]!))
+                            token.Revoke();
+                        return null;
+                    case nameof(IRefreshTokenRepository.RevokeAllForUserAndClientAsync):
+                        var family = refreshTokensByHash.Values
+                            .Where(token => token.UserId == (Guid)args![0]! && token.ClientId == (string)args[1]! && !token.IsRevoked)
+                            .ToList();
+                        family.ForEach(token => token.Revoke());
+                        FamilyRevocations++;
+                        return family.Count;
+                    case nameof(IRefreshTokenRepository.RotateAsync):
+                        if (!refreshTokensByHash.TryGetValue((string)args![0]!, out var rotating) || rotating.IsRevoked)
+                            return null;
+
+                        var replacement = Snapshot((RefreshToken)args[2]!);
+                        var marker = TokenBlacklistEntry.Create(
+                            RefreshToken.BuildRotationMarkerJti(rotating.TokenHash),
+                            RefreshToken.RotationMarkerTokenType,
+                            replacement.UserId.ToString(),
+                            replacement.ExpiresAt);
+                        if (blacklist.ContainsKey(marker.Jti))
+                            throw new InvalidOperationException("The refresh token rotation marker already exists.");
+
+                        rotating.Revoke();
+                        refreshTokensByHash[replacement.TokenHash] = replacement;
+                        blacklist[marker.Jti] = marker;
+                        return Snapshot(replacement);
+                    default:
+                        return null;
+                }
             }
         });
         var apiResources = HardeningProxy.Create<IApiResourceRepository>((method, args) =>
@@ -259,19 +313,81 @@ public sealed class InMemoryTokenServiceHarness : IDisposable
 
     public void Add(User user) => users[user.Id] = user;
 
+    public void HoldNextRefreshTokenLookups(int count)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
+        lock (stateLock)
+        {
+            if (tokenLookupGate is not null)
+                throw new InvalidOperationException("Refresh token lookups are already being held.");
+
+            tokenLookupGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            heldTokenLookups = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            tokenLookupsToHold = count;
+        }
+    }
+
+    public Task WaitForHeldRefreshTokenLookupsAsync() => heldTokenLookups?.Task
+        ?? throw new InvalidOperationException("Refresh token lookups are not being held.");
+
+    public void ReleaseHeldRefreshTokenLookups() => tokenLookupGate?.TrySetResult(true);
+
     public User? FindUser(Guid id) => users.GetValueOrDefault(id);
 
     public void AddResource(ApiResource resource) => resources.Add(resource);
 
     public void RevokeClientScope(string scope) => unavailableClientScopes.Add(scope);
 
-    public bool IsRefreshTokenRevoked(string rawToken) =>
-        refreshTokensByHash.TryGetValue(RefreshToken.Hash(rawToken), out var token) && token.IsRevoked;
+    public bool IsRefreshTokenRevoked(string rawToken)
+    {
+        lock (stateLock)
+        {
+            return refreshTokensByHash.TryGetValue(RefreshToken.Hash(rawToken), out var token) && token.IsRevoked;
+        }
+    }
 
-    public RefreshToken GetRefreshToken(string rawToken) =>
-        refreshTokensByHash[RefreshToken.Hash(rawToken)];
+    public RefreshToken GetRefreshToken(string rawToken)
+    {
+        lock (stateLock)
+        {
+            return Snapshot(refreshTokensByHash[RefreshToken.Hash(rawToken)]);
+        }
+    }
 
     public void Dispose() => rsa.Dispose();
+
+    private static async Task<RefreshToken?> AwaitHeldLookupAsync(
+        Task<bool> gate,
+        RefreshToken? token)
+    {
+        await gate;
+        return token;
+    }
+
+    private static RefreshToken Snapshot(RefreshToken source)
+    {
+        var constructor = typeof(RefreshToken).GetConstructor(
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
+            binder: null,
+            [typeof(Guid)],
+            modifiers: null) ?? throw new InvalidOperationException("RefreshToken constructor was not found.");
+        var snapshot = (RefreshToken)constructor.Invoke([source.Id]);
+
+        Set(nameof(RefreshToken.TokenHash), source.TokenHash);
+        Set(nameof(RefreshToken.ClientId), source.ClientId);
+        Set(nameof(RefreshToken.UserId), source.UserId);
+        Set(nameof(RefreshToken.Scope), source.Scope);
+        Set(nameof(RefreshToken.ClaimsJson), source.ClaimsJson);
+        Set(nameof(RefreshToken.IsRevoked), source.IsRevoked);
+        Set(nameof(RefreshToken.ExpiresAt), source.ExpiresAt);
+        Set(nameof(RefreshToken.CreatedAt), source.CreatedAt);
+        return snapshot;
+
+        void Set<T>(string propertyName, T value)
+        {
+            typeof(RefreshToken).GetProperty(propertyName)!.SetValue(snapshot, value);
+        }
+    }
 }
 
 /// <summary>

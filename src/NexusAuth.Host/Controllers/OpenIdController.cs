@@ -1,3 +1,5 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Antiforgery;
@@ -20,6 +22,7 @@ public class OpenIdController(
     ISsoSessionService sessionService,
     IAntiforgery antiforgery,
     IOptions<JwtOptions> jwtOptions,
+    IAccessTokenGrantStateValidator accessTokenGrantStateValidator,
     IOptions<WeChatMiniProgramOptions>? weChatOptions = null) : ControllerBase
 {
     private readonly ITokenSigningCredentialsProvider _signingCredentialsProvider = signingCredentialsProvider;
@@ -31,6 +34,8 @@ public class OpenIdController(
     private readonly ISsoSessionService _sessionService = sessionService;
     private readonly IAntiforgery _antiforgery = antiforgery;
     private readonly JwtOptions _jwtOptions = jwtOptions.Value;
+    private readonly IAccessTokenGrantStateValidator _accessTokenGrantStateValidator =
+        accessTokenGrantStateValidator;
     private static readonly HashSet<string> BaseUserInfoClaims =
     [
         "sub",
@@ -153,6 +158,12 @@ public class OpenIdController(
         if (!string.Equals(introspection.TokenUse, "access_token", StringComparison.Ordinal))
             return UserInfoUnauthorized("Only access tokens can call userinfo.", tokenWasSupplied: true);
 
+        if (!await _accessTokenGrantStateValidator.IsActiveAsync(
+            CreateIntrospectionPrincipal(bearerToken), ct))
+        {
+            return UserInfoUnauthorized("Access token grant is no longer active.", tokenWasSupplied: true);
+        }
+
         if (!OidcClaimEmissionPolicy.ParseScopes(introspection.Scope).Contains(OidcScopes.OpenId))
         {
             Response.Headers.WWWAuthenticate =
@@ -273,9 +284,15 @@ public class OpenIdController(
             return BadRequest(new { error = "invalid_request", error_description = "token is required." });
 
         var result = await _tokenService.IntrospectAsync(token, authenticationInput.ClientId, ct);
+        if (!result.Active)
+            return Ok(new { active = false });
+        if (!await _accessTokenGrantStateValidator.IsActiveAsync(
+            CreateIntrospectionPrincipal(token), ct))
+            return Ok(new { active = false });
+
         return Ok(new
         {
-            active = result.Active,
+            active = true,
             sub = result.Subject,
             client_id = result.ClientId,
             scope = result.Scope,
@@ -283,6 +300,15 @@ public class OpenIdController(
             iss = result.Issuer,
             token_use = result.TokenUse,
         });
+    }
+
+    private static ClaimsPrincipal CreateIntrospectionPrincipal(string token)
+    {
+        // TokenService has already validated signature, issuer, audience and lifetime.
+        // This projection only exposes the verified claims to the stateful grant check.
+        var handler = new JwtSecurityTokenHandler { MapInboundClaims = false };
+        var jwt = handler.ReadJwtToken(token);
+        return new ClaimsPrincipal(new ClaimsIdentity(jwt.Claims, "verified-access-token"));
     }
 
     /// <summary>
@@ -324,16 +350,26 @@ public class OpenIdController(
 
         if (!string.IsNullOrWhiteSpace(token))
         {
-            // 中文注释：token_type_hint 只是查找提示；按提示找不到时必须继续尝试其他 token 类型（RFC 7009 §2.1）。
-            if (string.Equals(tokenTypeHint, OAuthGrantTypes.RefreshToken, StringComparison.OrdinalIgnoreCase))
+            try
             {
-                if (!await RevokeRefreshTokenForClientAsync(token, authenticationInput.ClientId, ct))
+                // 中文注释：token_type_hint 只是查找提示；按提示找不到时必须继续尝试其他 token 类型（RFC 7009 §2.1）。
+                if (string.Equals(tokenTypeHint, OAuthGrantTypes.RefreshToken, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!await RevokeRefreshTokenForClientAsync(token, authenticationInput.ClientId, ct))
+                        await _tokenService.RevokeAccessTokenAsync(token, authenticationInput.ClientId, ct);
+                }
+                else
+                {
                     await _tokenService.RevokeAccessTokenAsync(token, authenticationInput.ClientId, ct);
+                    await RevokeRefreshTokenForClientAsync(token, authenticationInput.ClientId, ct);
+                }
             }
-            else
+            catch (TokenRevocationStorageException)
             {
-                await _tokenService.RevokeAccessTokenAsync(token, authenticationInput.ClientId, ct);
-                await RevokeRefreshTokenForClientAsync(token, authenticationInput.ClientId, ct);
+                Response.Headers.RetryAfter = "1";
+                return StatusCode(
+                    StatusCodes.Status503ServiceUnavailable,
+                    new { error = "temporarily_unavailable" });
             }
         }
 

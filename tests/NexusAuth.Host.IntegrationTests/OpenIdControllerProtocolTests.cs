@@ -4,9 +4,11 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
+using NexusAuth.Application.Clients;
 using NexusAuth.Application.Services.ExternalIdentity;
 using NexusAuth.Application.Services.Tokens;
 using NexusAuth.Application.Users;
+using NexusAuth.Domain.AggregateRoots.OAuthClients;
 using NexusAuth.Domain.AggregateRoots.Users;
 using NexusAuth.Host.Controllers;
 using NexusAuth.Shared.OAuth;
@@ -104,6 +106,68 @@ public sealed class OpenIdControllerProtocolTests
     }
 
     [Fact]
+    public async Task Userinfo_rejects_a_cryptographically_valid_token_after_client_or_resource_revocation()
+    {
+        using var harness = new InMemoryTokenServiceHarness();
+        var user = CreateUser();
+        harness.Add(user);
+        var accessToken = await harness.Service.IssueAccessTokenAsync(
+            "revoked-client",
+            OidcScopes.OpenId,
+            userId: user.Id);
+        var grantState = HardeningProxy.Create<IAccessTokenGrantStateValidator>((_, _) => false);
+        var controller = CreateUserInfoController(harness, user, grantState);
+        controller.Request.Headers.Authorization = $"Bearer {accessToken}";
+
+        var result = await controller.UserInfo(CancellationToken.None);
+
+        var unauthorized = Assert.IsType<UnauthorizedObjectResult>(result);
+        Assert.Equal("invalid_token", JsonSerializer.SerializeToElement(unauthorized.Value).GetProperty("error").GetString());
+    }
+
+    [Fact]
+    public async Task Introspection_reports_inactive_when_current_grant_state_rejects_the_token()
+    {
+        using var harness = new InMemoryTokenServiceHarness();
+        var user = CreateUser();
+        harness.Add(user);
+        var accessToken = await harness.Service.IssueAccessTokenAsync(
+            "revoked-client",
+            OidcScopes.OpenId,
+            userId: user.Id);
+        var client = OAuthClient.Create("revoked-client", "Revoked client");
+        var clientService = HardeningProxy.Create<IClientService>((method, _) =>
+            method.Name == nameof(IClientService.AuthenticateClientAsync)
+                ? ClientAuthenticationResult.Success(client)
+                : null);
+        var grantState = HardeningProxy.Create<IAccessTokenGrantStateValidator>((_, _) => false);
+        var controller = new OpenIdController(
+            signingCredentialsProvider: null!,
+            idTokenHintValidator: null!,
+            tokenService: harness.Service,
+            userService: null!,
+            clientService: clientService,
+            deviceAuthorizationService: null!,
+            sessionService: null!,
+            antiforgery: null!,
+            jwtOptions: Options.Create(new JwtOptions { Issuer = InMemoryTokenServiceHarness.Issuer }),
+            accessTokenGrantStateValidator: grantState);
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+
+        var result = await controller.Introspect(
+            clientId: client.ClientId,
+            clientSecret: "secret",
+            clientAssertionType: null,
+            clientAssertion: null,
+            token: accessToken);
+
+        var ok = Assert.IsType<OkObjectResult>(result);
+        var payload = JsonSerializer.SerializeToElement(ok.Value);
+        Assert.False(payload.GetProperty("active").GetBoolean());
+        Assert.Equal(["active"], payload.EnumerateObject().Select(property => property.Name));
+    }
+
+    [Fact]
     public async Task Userinfo_requires_openid_scope_and_returns_an_insufficient_scope_challenge()
     {
         using var harness = new InMemoryTokenServiceHarness();
@@ -167,12 +231,14 @@ public sealed class OpenIdControllerProtocolTests
             sessionService: null!,
             antiforgery: null!,
             jwtOptions: Options.Create(new JwtOptions { Issuer = InMemoryTokenServiceHarness.Issuer }),
+            accessTokenGrantStateValidator: TestAccessTokenGrantStateValidator.Active(),
             weChatOptions: Options.Create(new WeChatMiniProgramOptions { Enabled = weChatEnabled }));
     }
 
     private static OpenIdController CreateUserInfoController(
         InMemoryTokenServiceHarness harness,
-        User user)
+        User user,
+        IAccessTokenGrantStateValidator? grantState = null)
     {
         var users = HardeningProxy.Create<IUserService>((method, args) =>
             method.Name == nameof(IUserService.FindByIdAsync) && (Guid)args![0]! == user.Id
@@ -187,7 +253,8 @@ public sealed class OpenIdControllerProtocolTests
             deviceAuthorizationService: null!,
             sessionService: null!,
             antiforgery: null!,
-            jwtOptions: Options.Create(new JwtOptions { Issuer = InMemoryTokenServiceHarness.Issuer }));
+            jwtOptions: Options.Create(new JwtOptions { Issuer = InMemoryTokenServiceHarness.Issuer }),
+            accessTokenGrantStateValidator: grantState ?? TestAccessTokenGrantStateValidator.Active());
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
         return controller;
     }

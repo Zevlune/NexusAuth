@@ -134,6 +134,11 @@ public class RefreshTokenRepository : EfCoreEntityRepository<RefreshToken, Guid>
             }
 
             _dbContext.Add(replacement);
+            _dbContext.Add(TokenBlacklistEntry.Create(
+                RefreshToken.BuildRotationMarkerJti(tokenHash),
+                RefreshToken.RotationMarkerTokenType,
+                replacement.UserId.ToString(),
+                replacement.ExpiresAt));
             await _unitOfWork.CommitAsync(ct);
 
             if (ownsTransaction)

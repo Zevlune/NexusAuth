@@ -31,7 +31,8 @@ public sealed class AuthenticationDataCleanupHostedService(
                         "Authentication data cleanup deleted {Total} rows: authorization codes {AuthorizationCodes}, " +
                         "refresh tokens {RefreshTokens}, device authorizations {DeviceAuthorizations}, " +
                         "token blacklist entries {TokenBlacklistEntries}, WebAuthn challenges {WebAuthnChallenges}, " +
-                        "SSO sessions {SsoSessions}, login audit logs {LoginAuditLogs}, consent requests {ConsentRequests}.",
+                        "SSO sessions {SsoSessions}, login audit logs {LoginAuditLogs}, consent requests {ConsentRequests}, " +
+                        "email verification challenges {EmailVerificationChallenges}.",
                         result.Total,
                         result.AuthorizationCodes,
                         result.RefreshTokens,
@@ -40,7 +41,8 @@ public sealed class AuthenticationDataCleanupHostedService(
                         result.WebAuthnChallenges,
                         result.SsoSessions,
                         result.LoginAuditLogs,
-                        result.ConsentRequests);
+                        result.ConsentRequests,
+                        result.EmailVerificationChallenges);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {

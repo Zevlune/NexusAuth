@@ -4,6 +4,7 @@ using Luck.Framework.UnitOfWorks;
 using Microsoft.EntityFrameworkCore;
 using NexusAuth.Domain.Entities;
 using NexusAuth.Domain.Repositories;
+using Npgsql;
 
 namespace NexusAuth.Persistence.Repositories;
 
@@ -56,5 +57,31 @@ public class TokenBlacklistRepository : EfCoreEntityRepository<TokenBlacklistEnt
     {
         _dbContext.Add(entry);
         await _unitOfWork.CommitAsync(ct);
+    }
+
+    public async Task<bool> TryAddAsync(TokenBlacklistEntry entry, CancellationToken ct = default)
+    {
+        _dbContext.Add(entry);
+        try
+        {
+            await _unitOfWork.CommitAsync(ct);
+            return true;
+        }
+        catch (DbUpdateException exception) when (IsUniqueViolation(exception))
+        {
+            _dbContext.Entry(entry).State = EntityState.Detached;
+            return false;
+        }
+    }
+
+    private static bool IsUniqueViolation(DbUpdateException exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+                return true;
+        }
+
+        return false;
     }
 }

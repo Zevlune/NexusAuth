@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using NexusAuth.Shared.DependencyInjection;
 using NexusAuth.Shared.OAuth;
+using NexusAuth.Domain.Repositories;
 using static NexusAuth.Host.TokenEndpoint.TokenGrantHelper;
 
 namespace NexusAuth.Host.TokenEndpoint;
@@ -12,9 +13,9 @@ public class AuthorizationCodeGrantStrategy(
     IAuthorizationService authorizationService,
     ITokenService tokenService,
     IClientService clientService,
-    IUserService userService,
     ISecurityPolicyService securityPolicyService,
-    IOptions<JwtOptions> jwtOptions)
+    IOptions<JwtOptions> jwtOptions,
+    IGrantExchangeTransaction exchange)
     : ITokenGrantStrategy
 {
     public async Task<IActionResult> ExecuteAsync(TokenGrantContext context, CancellationToken ct)
@@ -39,55 +40,63 @@ public class AuthorizationCodeGrantStrategy(
         if (string.IsNullOrWhiteSpace(redirectUri))
             return new BadRequestObjectResult(new { error = "invalid_request", error_description = "redirect_uri is required." });
 
-        var result = await authorizationService.ValidateAndConsumeCodeAsync(code, authentication.ClientId, redirectUri, codeVerifier, ct);
-
-        if (!result.IsSuccess)
-            return new BadRequestObjectResult(new { error = "invalid_grant", error_description = result.Error });
-
-        var user = await userService.FindByIdAsync(result.UserId, ct);
-        if (user is not { IsActive: true } || !securityPolicyService.CheckUser(user).IsSuccess)
-            return new BadRequestObjectResult(new { error = "invalid_grant", error_description = "The user account is no longer active." });
-
-        TokenIssueResult accessTokenResult;
-        string? refreshToken;
-        string? idToken = null;
-        try
+        return await exchange.ExecuteAsync<IActionResult>(async transactionCt =>
         {
-            accessTokenResult = await tokenService.IssueAccessTokenWithMetadataAsync(result.ClientId, result.Scope, null, result.UserId, result.ClaimsJson, ct);
-            refreshToken = ShouldIssueRefreshToken(result.Scope)
-                ? await tokenService.IssueRefreshTokenAsync(result.ClientId, result.UserId, result.Scope, ct, result.ClaimsJson)
-                : null;
-            var includeIdToken = result.Scope.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                .Contains(OidcScopes.OpenId, StringComparer.Ordinal);
-            if (includeIdToken)
+            var result = await authorizationService.ValidateAndConsumeCodeAsync(code, authentication.ClientId, redirectUri, codeVerifier, transactionCt);
+
+            if (!result.IsSuccess)
+                return (new BadRequestObjectResult(new { error = "invalid_grant", error_description = result.Error }), false);
+
+            var user = await exchange.LockUserAsync(result.UserId, transactionCt);
+            if (user is not { IsActive: true } || !securityPolicyService.CheckUser(user).IsSuccess)
+                return (new BadRequestObjectResult(new { error = "invalid_grant", error_description = "The user account is no longer active." }), false);
+            // auth_time is recorded at whole-second precision. Equality is rejected
+            // conservatively so a grant cannot cross a security reset in that second.
+            if (user.TokenInvalidBefore is { } cutoff
+                && (result.AuthenticatedAt is null
+                    || result.AuthenticatedAt.Value.ToUnixTimeSeconds() <= cutoff.ToUnixTimeSeconds()))
+                return (new BadRequestObjectResult(new { error = "invalid_grant", error_description = "The authorization predates the account security reset." }), false);
+
+            TokenIssueResult accessTokenResult;
+            string? refreshToken;
+            string? idToken = null;
+            try
             {
-                // 中文注释：授权码里已经保存了 OIDC 上下文，这里在换 token 时继续带到 id_token 里。
-                idToken = await tokenService.IssueIdTokenAsync(
-                    result.ClientId,
-                    result.UserId,
-                    result.Nonce,
-                    accessTokenResult.AccessToken,
-                    result.ClaimsJson,
-                    result.AuthenticatedAt,
-                    result.Acr,
-                    result.Amr,
-                    ct);
+                accessTokenResult = await tokenService.IssueAccessTokenWithMetadataAsync(result.ClientId, result.Scope, null, result.UserId, result.ClaimsJson, transactionCt);
+                refreshToken = ShouldIssueRefreshToken(result.Scope)
+                    ? await tokenService.IssueRefreshTokenAsync(result.ClientId, result.UserId, result.Scope, transactionCt, result.ClaimsJson)
+                    : null;
+                var includeIdToken = result.Scope.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                    .Contains(OidcScopes.OpenId, StringComparer.Ordinal);
+                if (includeIdToken)
+                {
+                    // 中文注释：授权码里已经保存了 OIDC 上下文，这里在换 token 时继续带到 id_token 里。
+                    idToken = await tokenService.IssueIdTokenAsync(
+                        result.ClientId,
+                        result.UserId,
+                        result.Nonce,
+                        accessTokenResult.AccessToken,
+                        result.ClaimsJson,
+                        result.AuthenticatedAt,
+                        result.Acr,
+                        result.Amr,
+                        transactionCt);
+                }
             }
-        }
-        catch (TokenIssuanceException)
-        {
-            // 中文注释：授权码已经被消费，签发失败时返回 OAuth 错误 JSON 而不是框架 500。
-            return TokenIssuanceFailed();
-        }
+            catch (TokenIssuanceException)
+            {
+                return (TokenIssuanceFailed(), false);
+            }
 
-        return new OkObjectResult(new
-        {
-            access_token = accessTokenResult.AccessToken,
-            token_type = "Bearer",
-            refresh_token = refreshToken,
-            scope = result.Scope,
-            id_token = idToken,
-            expires_in = checked(jwtOptions.Value.AccessTokenLifetimeMinutes * 60),
-        });
+            return (new OkObjectResult(new
+            {
+                access_token = accessTokenResult.AccessToken,
+                token_type = "Bearer",
+                refresh_token = refreshToken,
+                scope = result.Scope,
+                id_token = idToken,
+                expires_in = checked(jwtOptions.Value.AccessTokenLifetimeMinutes * 60),
+            }), true);
+        }, ct);
     }
 }

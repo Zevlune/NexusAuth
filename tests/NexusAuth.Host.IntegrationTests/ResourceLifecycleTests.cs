@@ -252,6 +252,7 @@ public sealed class ResourceLifecycleTests
 
             var clients = HardeningProxy.Create<IOAuthClientRepository>((method, args) => method.Name switch
             {
+                nameof(IOAuthClientRepository.ExecuteInTransactionAsync) => HardeningProxy.InvokeTransactionCallback(args),
                 nameof(IOAuthClientRepository.FindByClientIdAsync) when client is not null && (string)args![0]! == client.ClientId => client,
                 nameof(IOAuthClientRepository.GetByIdAsync) when client is not null && (Guid)args![0]! == client.Id => client,
                 nameof(IOAuthClientRepository.AddAsync) => Record("client.add"),

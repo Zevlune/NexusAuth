@@ -1,4 +1,6 @@
 using NexusAuth.Domain.AggregateRoots.Users;
+using NexusAuth.Domain.AggregateRoots.ApiResources;
+using NexusAuth.Domain.AggregateRoots.OAuthClients;
 using NexusAuth.Domain.Entities;
 using NexusAuth.Shared.OAuth;
 using Xunit;
@@ -114,6 +116,68 @@ public sealed class AuthenticationTimestampTests
         Assert.Null(user.LockedUntil);
         Assert.InRange(user.CreatedAt.UtcDateTime, before.UtcDateTime, after.UtcDateTime);
         Assert.InRange(user.UpdatedAt.UtcDateTime, before.UtcDateTime, after.UtcDateTime);
+    }
+
+    [Fact]
+    public void Client_disable_and_permission_removal_advance_a_permanent_access_token_cutoff()
+    {
+        var client = OAuthClient.Create(
+            "client",
+            "Client",
+            allowedScopes: [OidcScopes.OpenId, "orders.api"],
+            allowedGrantTypes: [OAuthGrantTypes.AuthorizationCode, OAuthGrantTypes.RefreshToken]);
+        var instant = new DateTimeOffset(2020, 12, 5, 8, 0, 0, TimeSpan.FromHours(8))
+            .AddTicks(1234567);
+
+        client.Update(isActive: false);
+        var disabledCutoff = client.AccessTokensInvalidBefore!.Value;
+        Assert.Equal(0, disabledCutoff.UtcTicks % 10);
+        Assert.Equal(TimeSpan.Zero, disabledCutoff.Offset);
+
+        client.Update(isActive: true);
+        var activatedCutoff = client.AccessTokensInvalidBefore!.Value;
+        Assert.True(activatedCutoff > disabledCutoff);
+
+        client.InvalidateAccessTokens(instant);
+        var permissionCutoff = client.AccessTokensInvalidBefore!.Value;
+        client.Update(allowedScopes: [OidcScopes.OpenId], allowedGrantTypes: [OAuthGrantTypes.AuthorizationCode]);
+        Assert.True(client.AccessTokensInvalidBefore >= permissionCutoff);
+        Assert.True(activatedCutoff < client.AccessTokensInvalidBefore);
+    }
+
+    [Fact]
+    public void Resource_disable_and_reenable_each_advance_the_access_token_cutoff()
+    {
+        var resource = ApiResource.Create("orders", "Orders", "orders.api");
+        resource.InvalidateAccessTokens(
+            new DateTimeOffset(2020, 12, 5, 8, 0, 0, TimeSpan.FromHours(8)).AddTicks(1234567));
+        var cutoff = resource.AccessTokensInvalidBefore!.Value;
+
+        resource.Update(isActive: false);
+        var disabledCutoff = resource.AccessTokensInvalidBefore!.Value;
+        Assert.True(disabledCutoff > cutoff);
+        Assert.Equal(0, disabledCutoff.UtcTicks % 10);
+        Assert.Equal(TimeSpan.Zero, disabledCutoff.Offset);
+
+        resource.Update(isActive: true);
+        Assert.True(resource.AccessTokensInvalidBefore > disabledCutoff);
+    }
+
+    [Fact]
+    public void Client_scope_add_and_remove_each_advance_the_cutoff_but_idempotent_update_does_not()
+    {
+        var client = OAuthClient.Create(
+            "client",
+            "Client",
+            allowedScopes: [OidcScopes.OpenId]);
+
+        client.Update(allowedScopes: [OidcScopes.OpenId, "orders.api"]);
+        var afterAdd = client.AccessTokensInvalidBefore!.Value;
+        client.Update(allowedScopes: [OidcScopes.OpenId, "orders.api"]);
+        Assert.Equal(afterAdd, client.AccessTokensInvalidBefore);
+
+        client.Update(allowedScopes: [OidcScopes.OpenId]);
+        Assert.True(client.AccessTokensInvalidBefore > afterAdd);
     }
 
     [Theory]

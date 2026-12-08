@@ -135,6 +135,53 @@ CREATE INDEX ix_sso_sessions_expires_at
 CREATE INDEX ix_sso_sessions_revoked_at
     ON nexusauth.sso_sessions (revoked_at);
 
+-- One-time prompt=login and max_age reauthentication transactions.
+CREATE TABLE IF NOT EXISTS nexusauth.authorization_reauthentication_requests (
+    id                          uuid         NOT NULL,
+    request_id_hash             varchar(43)  NOT NULL,
+    browser_binding_hash        varchar(43)  NOT NULL,
+    authorization_request_hash  varchar(43)  NOT NULL,
+    authenticated_after         timestamptz  NOT NULL,
+    user_id                     uuid,
+    session_id                  uuid,
+    created_at                  timestamptz  NOT NULL,
+    expires_at                  timestamptz  NOT NULL,
+    bound_at                    timestamptz,
+    consumed_at                  timestamptz,
+    CONSTRAINT pk_authorization_reauthentication_requests PRIMARY KEY (id),
+    CONSTRAINT ck_reauth_requests_request_id_hash
+        CHECK (request_id_hash ~ '^[A-Za-z0-9_-]{43}$'),
+    CONSTRAINT ck_reauth_requests_auth_request_hash
+        CHECK (authorization_request_hash ~ '^[A-Za-z0-9_-]{43}$'),
+    CONSTRAINT ck_reauth_requests_browser_binding_hash
+        CHECK (browser_binding_hash ~ '^[A-Za-z0-9_-]{43}$'),
+    CONSTRAINT ck_reauth_requests_expiry_after_creation
+        CHECK (expires_at > created_at),
+    CONSTRAINT ck_reauth_requests_binding
+        CHECK (
+            (user_id IS NULL AND session_id IS NULL AND bound_at IS NULL)
+            OR (user_id IS NOT NULL AND session_id IS NOT NULL AND bound_at IS NOT NULL)
+        ),
+    CONSTRAINT ck_reauth_requests_consumption
+        CHECK (
+            consumed_at IS NULL
+            OR (
+                user_id IS NOT NULL
+                AND session_id IS NOT NULL
+                AND bound_at IS NOT NULL
+                AND consumed_at >= bound_at
+            )
+        )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ix_authorization_reauthentication_requests_request_id_hash
+    ON nexusauth.authorization_reauthentication_requests (request_id_hash);
+CREATE INDEX IF NOT EXISTS ix_authorization_reauthentication_requests_consume
+    ON nexusauth.authorization_reauthentication_requests
+        (request_id_hash, authorization_request_hash, user_id, session_id, consumed_at, expires_at);
+CREATE INDEX IF NOT EXISTS ix_authorization_reauthentication_requests_expires_at
+    ON nexusauth.authorization_reauthentication_requests (expires_at);
+
 -- ============================================================
 -- login_audit_logs
 -- ============================================================
@@ -180,6 +227,7 @@ CREATE TABLE nexusauth.oauth_clients (
     is_active                   boolean         NOT NULL DEFAULT true,
     is_system_managed           boolean         NOT NULL DEFAULT false,
     created_at                  timestamptz     NOT NULL,
+    access_tokens_invalid_before timestamptz,
     CONSTRAINT pk_oauth_clients PRIMARY KEY (id)
 );
 
@@ -220,6 +268,7 @@ CREATE TABLE nexusauth.api_resources (
     is_active       boolean         NOT NULL DEFAULT true,
     is_system_managed boolean       NOT NULL DEFAULT false,
     created_at      timestamptz     NOT NULL,
+    access_tokens_invalid_before timestamptz,
     CONSTRAINT pk_api_resources PRIMARY KEY (id)
 );
 
@@ -547,5 +596,40 @@ CREATE INDEX IF NOT EXISTS ix_second_factor_recovery_audits_user_id
     ON nexusauth.second_factor_recovery_audits (user_id);
 CREATE INDEX IF NOT EXISTS ix_second_factor_recovery_audits_occurred_at
     ON nexusauth.second_factor_recovery_audits (occurred_at);
+
+-- ============================================================
+-- email_verification_challenges
+-- Only a random salt and SHA-256 code hash are persisted.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS nexusauth.email_verification_challenges (
+    challenge_key     varchar(128)  NOT NULL,
+    normalized_email  varchar(256)  NOT NULL,
+    purpose           varchar(64)   NOT NULL,
+    salt              bytea         NOT NULL,
+    code_hash         bytea         NOT NULL,
+    expires_at        timestamptz   NOT NULL,
+    failed_attempts   integer       NOT NULL DEFAULT 0,
+    created_at        timestamptz   NOT NULL,
+    CONSTRAINT pk_email_verification_challenges PRIMARY KEY (challenge_key),
+    CONSTRAINT ck_email_verification_challenges_key
+        CHECK (length(challenge_key) > 0),
+    CONSTRAINT ck_email_verification_challenges_email
+        CHECK (length(normalized_email) > 0),
+    CONSTRAINT ck_email_verification_challenges_purpose
+        CHECK (length(purpose) > 0),
+    CONSTRAINT ck_email_verification_challenges_salt
+        CHECK (octet_length(salt) > 0),
+    CONSTRAINT ck_email_verification_challenges_code_hash
+        CHECK (octet_length(code_hash) = 32),
+    CONSTRAINT ck_email_verification_challenges_failed_attempts
+        CHECK (failed_attempts >= 0),
+    CONSTRAINT ck_email_verification_challenges_expiry
+        CHECK (expires_at > created_at)
+);
+
+CREATE INDEX IF NOT EXISTS ix_email_verification_challenges_expires_at
+    ON nexusauth.email_verification_challenges (expires_at);
+CREATE INDEX IF NOT EXISTS ix_email_verification_challenges_email_expires_at
+    ON nexusauth.email_verification_challenges (normalized_email, expires_at);
 
 COMMIT;

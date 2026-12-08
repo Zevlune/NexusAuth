@@ -172,6 +172,7 @@ public sealed class ClientServiceHardeningTests
 
         await harness.Service.UpdateAsync(client.Id, Update(isActive: false));
         Assert.Contains("RevokeAllForClientAsync:web-client", harness.Calls);
+        Assert.NotNull(client.AccessTokensInvalidBefore);
     }
 
     [Fact]
@@ -183,6 +184,7 @@ public sealed class ClientServiceHardeningTests
         await harness.Service.ResetCredentialAsync(client.Id, new GenerateClientCredentialRequest());
 
         Assert.Contains("RevokeAllForClientAsync:web-client", harness.Calls);
+        Assert.NotNull(client.AccessTokensInvalidBefore);
     }
 
     [Fact]
@@ -346,6 +348,8 @@ public sealed class ClientServiceHardeningTests
             {
                 switch (method.Name)
                 {
+                    case nameof(IOAuthClientRepository.ExecuteInTransactionAsync):
+                        return HardeningProxy.InvokeTransactionCallback(args);
                     case nameof(IOAuthClientRepository.FindByClientIdAsync):
                         return client is not null && client.ClientId == (string)args![0]! ? client : null;
                     case nameof(IOAuthClientRepository.GetByIdAsync):
@@ -391,7 +395,8 @@ public sealed class ClientServiceHardeningTests
                     Calls.Add($"RevokeAllForClientAsync:{args![0]}");
                 return null;
             });
-            var blacklist = HardeningProxy.Create<ITokenBlacklistRepository>((_, _) => null);
+            var blacklist = HardeningProxy.Create<ITokenBlacklistRepository>((method, _) =>
+                method.Name == nameof(ITokenBlacklistRepository.TryAddAsync) ? true : null);
 
             _serviceProvider = new ServiceCollection()
                 .AddSingleton(blacklist)

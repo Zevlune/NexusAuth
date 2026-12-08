@@ -147,7 +147,8 @@ public sealed class EndSessionTests
             deviceAuthorizationService: null!,
             sessionService: sessions,
             antiforgery: new TestAntiforgery(),
-            jwtOptions: Options.Create(new JwtOptions { Issuer = "https://issuer.example" }));
+            jwtOptions: Options.Create(new JwtOptions { Issuer = "https://issuer.example" }),
+            accessTokenGrantStateValidator: TestAccessTokenGrantStateValidator.Active());
         controller.ControllerContext = new ControllerContext
         {
             HttpContext = new DefaultHttpContext { RequestServices = services },

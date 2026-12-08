@@ -99,7 +99,9 @@ curl -H "Authorization: Bearer $NEXUSAUTH_ACCESS_TOKEN" \
   http://localhost:5051/api/auth/me
 ```
 
-Bearer 使用 `Auth:Authority` 作为 issuer、`Auth:Audience` 作为 audience，只接受 RS256 签名且 `token_use=access_token` 的 access token。`client_id` 等于 `Auth:ClientId` 或出现在 `Auth:AllowedBearerClientIds` 后，再由 `IUserTokenValidator` 检查用户禁用、会话撤销、token epoch 和 jti 黑名单。JWT Bearer 与 OIDC 登录共用标准框架的 metadata manager，因此 Discovery 和 JWKS 使用同一份缓存。
+Bearer 使用 `Auth:Authority` 作为 issuer、`Auth:Audience` 作为 audience，只接受 RS256 签名且 `token_use=access_token` 的 access token。`client_id` 等于 `Auth:ClientId` 或出现在 `Auth:AllowedBearerClientIds` 后，`IUserTokenValidator` 检查用户禁用、会话撤销、token epoch 和 jti 黑名单，`IAccessTokenGrantStateValidator` 再检查客户端与资源当前启用状态、AllowedScopes、资源关联、audience、实体创建时间以及持久化失效截止点。新 token 的 `iat_us` 与标准 `iat` 必须一致，在线校验优先使用微秒精度；缺少 `iat_us` 的旧 token 按整秒时间保守判断。客户端或资源停用、scope 或关联撤回后，即使重新启用，旧 access token 也不会恢复为有效；启用、scope/grant 新增和资源关联新增也会推进 cutoff，因此撤销事务提交前基于旧快照签发的 token 仍会失效。删除后以相同 `client_id` 或 audience 重建实体时，旧 token 也会因早于新实体 `CreatedAt` 而失效。JWT Bearer 与 OIDC 登录共用标准框架的 metadata manager，因此 Discovery 和 JWKS 使用同一份缓存。
+
+上述 checks 每次 Bearer 请求在线读取共享数据库。只做 JWT 本地验签、不调用 Host introspection 或 Workbench 这类在线校验的资源服务无法即时获知停用和权限撤回，只能等待 JWT 到期；高风险资源应缩短 access token 生命周期并执行等价的在线状态检查。
 
 OIDC ID token 的 audience 是 `Auth:ClientId`，不能作为 API Bearer token。请求只要出现任意 `Authorization` 头就选择 Bearer；头为空、方案不是 Bearer 或 token 无效时返回 401，即使同一请求带有有效 Cookie 也不回退。受保护 API 由框架附带 `WWW-Authenticate: Bearer`；`/api/auth/me` 因 `AllowAnonymous` 自行返回 401，不附带该 challenge。
 

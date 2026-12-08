@@ -27,6 +27,7 @@ public sealed class ProtocolConstantsContractTests
             sessionService: null!,
             antiforgery: null!,
             jwtOptions: Options.Create(new JwtOptions { Issuer = "https://issuer.example" }),
+            accessTokenGrantStateValidator: TestAccessTokenGrantStateValidator.Active(),
             weChatOptions: Options.Create(new WeChatMiniProgramOptions { Enabled = false }));
 
         var result = Assert.IsType<OkObjectResult>(controller.Discovery());

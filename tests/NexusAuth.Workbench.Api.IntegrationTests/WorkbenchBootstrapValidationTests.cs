@@ -244,6 +244,7 @@ public sealed class WorkbenchBootstrapValidationTests
         });
         var services = new ServiceCollection();
         services.AddWorkbenchAuthentication(configuration);
+        services.AddTestAccessTokenGrantStateValidator();
         using var provider = services.BuildServiceProvider();
 
         var options = provider.GetRequiredService<IOptions<NexusAuthClientOptions>>().Value;

@@ -13,6 +13,16 @@ public interface IEmailVerificationCodeService : ISingletonDependency
         string purpose,
         string binding,
         CancellationToken cancellationToken = default);
-    bool TryVerify(string email, string purpose, string binding, string code);
-    bool TryConsume(string email, string purpose, string binding, string code);
+    Task<bool> TryVerifyAsync(
+        string email,
+        string purpose,
+        string binding,
+        string code,
+        CancellationToken cancellationToken = default);
+    Task<bool> TryConsumeAsync(
+        string email,
+        string purpose,
+        string binding,
+        string code,
+        CancellationToken cancellationToken = default);
 }

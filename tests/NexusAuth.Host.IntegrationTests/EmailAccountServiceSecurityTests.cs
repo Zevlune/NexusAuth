@@ -3,7 +3,6 @@ using Microsoft.EntityFrameworkCore.Metadata;
 using System.Reflection;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -307,13 +306,14 @@ public sealed class EmailAccountServiceSecurityTests
                 return null;
             });
 
+            var store = new TestEmailVerificationCodeStore();
             var services = new ServiceCollection();
-            services.AddMemoryCache();
             services.AddSingleton<TimeProvider>(Clock);
             services.AddSingleton<IEmailSender>(Sender);
+            services.AddSingleton<EmailSendRateLimiter>();
+            services.AddScoped<IEmailVerificationCodeStore>(_ => store);
             provider = services.BuildServiceProvider();
             var codes = new EmailVerificationCodeService(
-                provider.GetRequiredService<IMemoryCache>(),
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 Options.Create(new SmtpOptions { Enabled = true }),
                 Clock);

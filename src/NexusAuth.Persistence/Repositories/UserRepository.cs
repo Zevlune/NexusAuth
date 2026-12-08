@@ -2,6 +2,7 @@ using Luck.EntityFrameworkCore.Repositories;
 using Luck.Framework.UnitOfWorks;
 using Microsoft.EntityFrameworkCore;
 using NexusAuth.Domain.AggregateRoots.Users;
+using NexusAuth.Domain.Entities;
 using NexusAuth.Domain.Repositories;
 using Npgsql;
 
@@ -250,8 +251,18 @@ public class UserRepository : EfCoreAggregateRootRepository<User, Guid>, IUserRe
 
     public async Task DeleteAsync(User user, CancellationToken ct = default)
     {
+        var ownsTransaction = _dbContext.Database.CurrentTransaction is null;
+        await using var transaction = ownsTransaction
+            ? await _dbContext.Database.BeginTransactionAsync(ct)
+            : null;
+
         Remove(user);
         await _unitOfWork.CommitAsync(ct);
+        await _dbContext.Set<ConsentGrant>()
+            .Where(grant => grant.UserId == user.Id)
+            .ExecuteDeleteAsync(ct);
+        if (transaction is not null)
+            await transaction.CommitAsync(ct);
     }
 
     public async Task<User?> RegisterFailedLoginAsync(

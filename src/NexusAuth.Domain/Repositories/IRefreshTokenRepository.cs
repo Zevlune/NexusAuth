@@ -32,10 +32,10 @@ public interface IRefreshTokenRepository : IEntityRepository<RefreshToken, Guid>
     Task<int> RevokeAllForUserAndClientAsync(Guid userId, string clientId, CancellationToken ct = default);
 
     /// <summary>
-    /// Atomically revokes the matching active token and persists replacement
-    /// in one database transaction. The replacement is returned only when the
-    /// conditional UPDATE matched exactly one row; a concurrent second use
-    /// therefore returns null.
+    /// Atomically revokes the matching active token and persists both the
+    /// replacement and its rotation marker in one database transaction. The
+    /// replacement is returned only when the conditional UPDATE matched exactly
+    /// one row; a concurrent second use therefore returns null.
     /// </summary>
     Task<RefreshToken?> RotateAsync(
         string tokenHash,

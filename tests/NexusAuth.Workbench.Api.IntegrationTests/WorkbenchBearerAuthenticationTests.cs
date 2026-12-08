@@ -25,6 +25,30 @@ public sealed class WorkbenchBearerAuthenticationTests(
         Assert.Equal(HttpStatusCode.OK, cookieResponse.StatusCode);
     }
 
+    [Fact]
+    public async Task Bearer_token_is_rejected_when_client_or_resource_grant_state_is_revoked()
+    {
+        fixture.SetGrantStateActive(true);
+        try
+        {
+            using var bearer = fixture.CreateBearerClient(
+                WorkbenchAdministrationAuthorizationFixture.AdministratorId);
+
+            fixture.SetGrantStateActive(false);
+            using var denied = await bearer.GetAsync("/api/users");
+            Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
+            AssertBearerChallenge(denied);
+
+            fixture.SetGrantStateActive(true);
+            using var restored = await bearer.GetAsync("/api/users");
+            Assert.Equal(HttpStatusCode.OK, restored.StatusCode);
+        }
+        finally
+        {
+            fixture.SetGrantStateActive(true);
+        }
+    }
+
     [Theory]
     [InlineData("issuer")]
     [InlineData("audience")]

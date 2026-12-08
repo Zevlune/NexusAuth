@@ -135,6 +135,7 @@ public sealed class OidcAuthorityTests
             services.AddScoped<IUserTokenValidator>(_ =>
                 RecordingDispatchProxy.Create<IUserTokenValidator>((_, _) => false));
             services.AddWorkbenchAuthentication(CreateConfiguration(authority));
+            services.AddTestAccessTokenGrantStateValidator();
             using var provider = services.BuildServiceProvider(new ServiceProviderOptions
             {
                 ValidateScopes = true,
@@ -195,6 +196,7 @@ public sealed class OidcAuthorityTests
         services.AddScoped<IUserTokenValidator>(_ =>
             RecordingDispatchProxy.Create<IUserTokenValidator>((_, _) => false));
         services.AddWorkbenchAuthentication(CreateConfiguration());
+        services.AddTestAccessTokenGrantStateValidator();
         services.PostConfigure<OpenIdConnectOptions>(
             WorkbenchAuthenticationDefaults.OpenIdConnectScheme,
             options => options.ConfigurationManager = manager);
@@ -262,6 +264,7 @@ public sealed class OidcAuthorityTests
         services.AddScoped<IUserTokenValidator>(_ =>
             RecordingDispatchProxy.Create<IUserTokenValidator>((_, _) => false));
         services.AddWorkbenchAuthentication(CreateConfiguration(authority, requireHttpsMetadata));
+        services.AddTestAccessTokenGrantStateValidator();
         services.AddHttpClient(WorkbenchAuthenticationDefaults.BackchannelHttpClient)
             .ConfigurePrimaryHttpMessageHandler(() => recorder);
         return services.BuildServiceProvider(new ServiceProviderOptions

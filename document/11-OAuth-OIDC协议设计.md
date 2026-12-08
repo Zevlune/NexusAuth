@@ -238,6 +238,10 @@ UserInfo 从 access token 中携带的 claims 请求恢复 `userinfo` section �
 
 `GET /connect/userinfo` 和 `POST /connect/userinfo` 都只接受有效的用户 access token，不接受 ID Token、refresh token 或客户端凭据 token。access token 必须包含 `openid` scope；缺少 `openid` 时返回 `403 insufficient_scope`。仅包含 `openid` 时，响应至少有 `sub`；增加 `profile` 后才可返回 `name`、`preferred_username` 等资料 claim，`email` 和 `phone` 相关 claim 分别要求对应 scope。token 无效、已撤销、不是 access token 或对应用户已停用时返回 `401 invalid_token`。UserInfo 响应始终设置 `Cache-Control: no-store`。
 
+`/connect/userinfo` 与 `/connect/introspect` 还会按当前持久化状态重验客户端启用状态、`AllowedScopes`、客户端与 API resource 的关联和资源启用状态。客户端停用、资源停用、scope/grant 或关联撤回会推进各自的 `access_tokens_invalid_before` 截止点；token 的签发时间不晚于截止点，或不晚于实体的 `CreatedAt` 时返回 inactive。新签发的 access token 同时包含标准整秒 `iat` 和受签名保护的微秒级 `iat_us`；在线校验要求二者表示同一秒并优先使用 `iat_us`。重新启用客户端或资源、增加 scope/grant 或新增资源关联也只在发生实际变化时推进截止点，以淘汰撤销事务未提交期间基于旧快照签发的 token。删除后以相同 `client_id` 或 audience 重建实体时，更早签发的 token 也不会借用新实体复活。升级已有数据库必须应用 `database/migrations/20261205_03_access_token_grant_state.sql`。
+
+这些保证属于在线校验。业务 API 如果只离线验证 JWT 签名和有效期，客户端/资源停用及权限撤回不会立即传播；它必须调用 introspection、使用 Workbench 的在线校验，或实现等价的数据库状态检查。基于 SQL 的关联删除 cutoff 使用 `clock_timestamp()`，表示语句实际执行时刻而不是事务开始时刻。升级前签发且没有 `iat_us` 的旧 token 仍按整秒 `iat` 保守判断，与截止点或实体创建时间同一秒时会被拒绝；升级后的 token 在 `iat_us` 超出范围、格式错误或与标准 `iat` 不一致时 fail closed。
+
 ### RP-Initiated Logout
 
 客户端通过 GET 调用 `/connect/endsession` 时，如果提供 `post_logout_redirect_uri`，必须同时提供有效的 `id_token_hint`。Provider 会根据 ID Token 识别客户端，并要求登出回调地址与客户端登记值精确匹配。GET 只显示确认页，不修改 Cookie、会话或 Token；用户提交带防伪令牌的 POST 后：

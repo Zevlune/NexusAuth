@@ -2,6 +2,7 @@ using Luck.Framework.UnitOfWorks;
 using Microsoft.EntityFrameworkCore;
 using NexusAuth.Domain.AggregateRoots.ApiResources;
 using NexusAuth.Domain.AggregateRoots.OAuthClients;
+using NexusAuth.Domain.AggregateRoots.Users;
 using NexusAuth.Domain.Entities;
 using NexusAuth.Persistence.Repositories;
 using NexusAuth.Shared.OAuth;
@@ -55,15 +56,22 @@ public sealed class ResourceLifecyclePostgreSqlTests
         Assert.False(await context.ApiResources.AnyAsync(value => value.Id == resource.Id));
         Assert.False(await context.ClientApiResources.AnyAsync(value => value.ApiResourceId == resource.Id));
 
-        var scopesAfterDelete = await context.OAuthClients
+        var clientsAfterDelete = await context.OAuthClients
             .AsNoTracking()
             .Where(value => value.Id == assignedClient.Id
                 || value.Id == legacyClient.Id
                 || value.Id == unrelatedClient.Id)
-            .ToDictionaryAsync(value => value.Id, value => value.AllowedScopes);
-        Assert.DoesNotContain(audience, scopesAfterDelete[assignedClient.Id]);
-        Assert.DoesNotContain(audience, scopesAfterDelete[legacyClient.Id]);
-        Assert.Equal([otherAudience], scopesAfterDelete[unrelatedClient.Id]);
+            .ToDictionaryAsync(value => value.Id, value => new
+            {
+                value.AllowedScopes,
+                value.AccessTokensInvalidBefore,
+            });
+        Assert.DoesNotContain(audience, clientsAfterDelete[assignedClient.Id].AllowedScopes);
+        Assert.DoesNotContain(audience, clientsAfterDelete[legacyClient.Id].AllowedScopes);
+        Assert.Equal([otherAudience], clientsAfterDelete[unrelatedClient.Id].AllowedScopes);
+        Assert.NotNull(clientsAfterDelete[assignedClient.Id].AccessTokensInvalidBefore);
+        Assert.NotNull(clientsAfterDelete[legacyClient.Id].AccessTokensInvalidBefore);
+        Assert.Null(clientsAfterDelete[unrelatedClient.Id].AccessTokensInvalidBefore);
 
         // Reusing an audience after deletion must not inherit an old client's authorization.
         var replacement = ApiResource.Create($"replacement-{suffix}", "Replacement", audience);
@@ -159,6 +167,16 @@ public sealed class ResourceLifecyclePostgreSqlTests
             .AsNoTracking()
             .SingleAsync(value => value.Id == client.Id);
         Assert.Equal(OidcScopes.All, storedClient.AllowedScopes);
+        var cutoffAfterRemoval = Assert.IsType<DateTimeOffset>(storedClient.AccessTokensInvalidBefore);
+
+        await new ClientApiResourceRepository(new TestUnitOfWork(context))
+            .AddAsync(ClientApiResource.Create(client.Id, resource.Id));
+        context.ChangeTracker.Clear();
+        var restoredClient = await context.OAuthClients
+            .AsNoTracking()
+            .SingleAsync(value => value.Id == client.Id);
+        Assert.NotNull(restoredClient.AccessTokensInvalidBefore);
+        Assert.True(restoredClient.AccessTokensInvalidBefore > cutoffAfterRemoval);
     }
 
     [PostgreSqlTheory]
@@ -185,6 +203,7 @@ public sealed class ResourceLifecyclePostgreSqlTests
             .AsNoTracking()
             .SingleAsync(value => value.Id == client.Id);
         Assert.Equal(OidcScopes.All, storedClient.AllowedScopes);
+        Assert.NotNull(storedClient.AccessTokensInvalidBefore);
     }
 
     [PostgreSqlTheory]
@@ -259,7 +278,8 @@ public sealed class ResourceLifecyclePostgreSqlTests
         var client = OAuthClient.Create($"deleted-client-{suffix}", "Deleted client");
         var resource = ApiResource.Create($"client-resource-{suffix}", "Client resource", $"client-{suffix}.api");
         var secret = OAuthClientSecret.CreateSharedSecret(client.Id, $"secret-{suffix}");
-        var userId = Guid.NewGuid();
+        var user = User.Create($"consent-user-{suffix}", "Test-password-only-123!", "Consent user");
+        var userId = user.Id;
         var authorizationCode = AuthorizationCode.Create(
             client.ClientId,
             userId,
@@ -271,7 +291,7 @@ public sealed class ResourceLifecyclePostgreSqlTests
         approvedDevice.Approve(userId);
         var consent = ConsentGrant.Create(userId, client.ClientId, OidcScopes.OpenId, claims: null);
 
-        context.AddRange(client, resource, secret, authorizationCode, refreshToken, pendingDevice, approvedDevice, consent);
+        context.AddRange(user, client, resource, secret, authorizationCode, refreshToken, pendingDevice, approvedDevice, consent);
         context.Add(ClientApiResource.Create(client.Id, resource.Id));
         await context.SaveChangesAsync();
         context.ChangeTracker.Clear();

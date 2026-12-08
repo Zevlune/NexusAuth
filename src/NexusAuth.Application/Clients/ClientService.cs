@@ -333,20 +333,23 @@ public class ClientService(
                 client.SetJwks(generatedCredential.Jwks);
         }
 
-        await clientRepository.AddAsync(client, ct);
-
-        if (generatedCredential?.Secret is not null)
-            await clientSecretRepository.AddAsync(generatedCredential.Secret, ct);
-
-        foreach (var apiResourceId in apiResourceIds)
+        return await clientRepository.ExecuteInTransactionAsync(async transactionCt =>
         {
-            var association = ClientApiResource.Create(client.Id, apiResourceId);
-            await clientApiResourceRepository.AddAsync(association, ct);
-        }
+            await clientRepository.AddAsync(client, transactionCt);
 
-        return new ClientMutationResultDto(
-            await MapClientAsync(client, ct),
-            generatedCredential?.Dto);
+            if (generatedCredential?.Secret is not null)
+                await clientSecretRepository.AddAsync(generatedCredential.Secret, transactionCt);
+
+            foreach (var apiResourceId in apiResourceIds)
+            {
+                var association = ClientApiResource.Create(client.Id, apiResourceId);
+                await clientApiResourceRepository.AddAsync(association, transactionCt);
+            }
+
+            return new ClientMutationResultDto(
+                await MapClientAsync(client, transactionCt),
+                generatedCredential?.Dto);
+        }, ct);
     }
 
     public async Task<ClientDto> UpdateAsync(Guid id, UpdateClientRequest request, CancellationToken ct = default)
@@ -375,50 +378,53 @@ public class ClientService(
             : ResolveTokenEndpointAuthMethod(request.TokenEndpointAuthMethod);
         var wasActive = client.IsActive;
 
-        client.Update(
-            request.ClientName,
-            request.Description,
-            request.RedirectUris,
-            request.PostLogoutRedirectUris,
-            allowedScopes,
-            request.AllowedGrantTypes,
-            request.RequirePkce,
-            request.IsActive,
-            tokenEndpointAuthMethod,
-            jwks: request.Jwks,
-            jwksUri: request.JwksUri,
-            requireConsent: request.RequireConsent);
-
-        await clientRepository.UpdateAsync(client, ct);
-
-        if (wasActive && !client.IsActive)
+        return await clientRepository.ExecuteInTransactionAsync(async transactionCt =>
         {
-            // 中文注释：停用客户端时撤销其 refresh token，避免重新启用后旧授权自动复活。
-            await refreshTokenRepository.RevokeAllForClientAsync(client.ClientId, ct);
-            logger.LogLuckInformation(
-                "Client deactivated; refresh tokens revoked. ClientId={ClientId} Outcome={Outcome}",
-                [client.ClientId, "ClientRefreshTokensRevoked"]);
-        }
+            client.Update(
+                request.ClientName,
+                request.Description,
+                request.RedirectUris,
+                request.PostLogoutRedirectUris,
+                allowedScopes,
+                request.AllowedGrantTypes,
+                request.RequirePkce,
+                request.IsActive,
+                tokenEndpointAuthMethod,
+                jwks: request.Jwks,
+                jwksUri: request.JwksUri,
+                requireConsent: request.RequireConsent);
 
-        if (apiResourceIds is not null)
-        {
-            var existingIds = (existingResources ?? []).Select(resource => resource.Id).ToHashSet();
+            await clientRepository.UpdateAsync(client, transactionCt);
 
-            var toAdd = apiResourceIds.Except(existingIds);
-            foreach (var apiResourceId in toAdd)
+            if (wasActive && !client.IsActive)
             {
-                var association = ClientApiResource.Create(client.Id, apiResourceId);
-                await clientApiResourceRepository.AddAsync(association, ct);
+                // 中文注释：停用客户端时撤销其 refresh token，避免重新启用后旧授权自动复活。
+                await refreshTokenRepository.RevokeAllForClientAsync(client.ClientId, transactionCt);
+                logger.LogLuckInformation(
+                    "Client deactivated; refresh tokens revoked. ClientId={ClientId} Outcome={Outcome}",
+                    [client.ClientId, "ClientRefreshTokensRevoked"]);
             }
 
-            var toRemove = existingIds.Except(apiResourceIds);
-            foreach (var apiResourceId in toRemove)
+            if (apiResourceIds is not null)
             {
-                await clientApiResourceRepository.RemoveAsync(client.Id, apiResourceId, ct);
-            }
-        }
+                var existingIds = (existingResources ?? []).Select(resource => resource.Id).ToHashSet();
 
-        return await MapClientAsync(client, ct);
+                var toAdd = apiResourceIds.Except(existingIds);
+                foreach (var apiResourceId in toAdd)
+                {
+                    var association = ClientApiResource.Create(client.Id, apiResourceId);
+                    await clientApiResourceRepository.AddAsync(association, transactionCt);
+                }
+
+                var toRemove = existingIds.Except(apiResourceIds);
+                foreach (var apiResourceId in toRemove)
+                {
+                    await clientApiResourceRepository.RemoveAsync(client.Id, apiResourceId, transactionCt);
+                }
+            }
+
+            return await MapClientAsync(client, transactionCt);
+        }, ct);
     }
 
     public async Task<ClientMutationResultDto> GenerateCredentialAsync(Guid id, GenerateClientCredentialRequest request, CancellationToken ct = default)
@@ -467,11 +473,13 @@ public class ClientService(
 
         await clientSecretRepository.AddAsync(generatedCredential.Secret, ct);
 
-        // 中文注释：重置凭据通常意味着旧凭据可能泄露，用旧凭据换到的 refresh token 一并撤销。
+        // 中文注释：重置凭据通常意味着旧凭据可能泄露，已签发的 access token 和 refresh token 一并撤销。
+        client.InvalidateAccessTokens(DateTimeOffset.UtcNow);
+        await clientRepository.UpdateAsync(client, ct);
         await refreshTokenRepository.RevokeAllForClientAsync(client.ClientId, ct);
         logger.LogLuckInformation(
-            "Client credential reset; refresh tokens revoked. ClientId={ClientId} Outcome={Outcome}",
-            [client.ClientId, "ClientRefreshTokensRevoked"]);
+            "Client credential reset; access and refresh tokens revoked. ClientId={ClientId} Outcome={Outcome}",
+            [client.ClientId, "ClientTokensRevoked"]);
 
         client = await clientRepository.GetByIdAsync(id, ct)
             ?? throw new KeyNotFoundException($"Client with id {id} not found.");

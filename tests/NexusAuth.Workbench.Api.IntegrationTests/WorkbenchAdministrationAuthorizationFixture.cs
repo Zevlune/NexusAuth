@@ -49,6 +49,7 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
     private readonly HashSet<string> blacklistedJtis = new(StringComparer.Ordinal);
     private readonly TestTokenClient tokenClient;
     private int userLookupCount;
+    private int grantStateActive = 1;
 
     public WorkbenchAdministrationAuthorizationFixture() : this(ClientId)
     {
@@ -112,6 +113,8 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
                 Replace(services, RecordingDispatchProxy.Create<ITokenBlacklistRepository>((method, args) =>
                     method.Name == nameof(ITokenBlacklistRepository.ExistsActiveAsync)
                     && IsBlacklisted((string)args![0]!)));
+                Replace(services, RecordingDispatchProxy.Create<IAccessTokenGrantStateValidator>((_, _) =>
+                    Volatile.Read(ref grantStateActive) == 1));
                 Replace(services, RecordingDispatchProxy.Create<IApiResourceService>((method, _) =>
                     method.Name == nameof(IApiResourceService.GetAllAsync)
                         ? new List<ApiResourceDto>()
@@ -220,6 +223,8 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
     }
 
     public void ResetUserLookups() => Interlocked.Exchange(ref userLookupCount, 0);
+
+    public void SetGrantStateActive(bool active) => Volatile.Write(ref grantStateActive, active ? 1 : 0);
 
     public IReadOnlyList<(string Token, string TokenTypeHint)> RevokedTokens => tokenClient.RevokedTokens;
 

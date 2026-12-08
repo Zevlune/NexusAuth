@@ -294,6 +294,7 @@ public sealed class TokenEndpointHardeningTests : IClassFixture<TokenEndpointHar
         services.AddSingleton(tokenService ?? HardeningProxy.Create<ITokenService>((_, _) => null));
         services.AddSingleton(authorizationService ?? HardeningProxy.Create<IAuthorizationService>((_, _) => null));
         services.AddSingleton(users);
+        services.AddSingleton<IGrantExchangeTransaction, TestGrantExchangeTransaction>();
         services.AddSingleton((policy ?? new TestSecurityPolicy()).Service);
         services.AddSingleton(HardeningProxy.Create<IDeviceAuthorizationService>((_, _) => null));
         services.AddSingleton(HardeningProxy.Create<IWeChatMiniProgramLoginService>((_, _) => null));
@@ -320,7 +321,8 @@ public sealed class TokenEndpointHardeningTests : IClassFixture<TokenEndpointHar
             deviceAuthorizationService: null!,
             sessionService: null!,
             antiforgery: null!,
-            jwtOptions: Options.Create(new JwtOptions { Issuer = Issuer }));
+            jwtOptions: Options.Create(new JwtOptions { Issuer = Issuer }),
+            accessTokenGrantStateValidator: TestAccessTokenGrantStateValidator.Active());
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
         return controller;
     }

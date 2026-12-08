@@ -462,6 +462,8 @@ public sealed class UserTokenValidatorTests
                     case nameof(ITokenBlacklistRepository.AddAsync):
                         blacklistedJtis.Add(((TokenBlacklistEntry)args![0]!).Jti);
                         return null;
+                    case nameof(ITokenBlacklistRepository.TryAddAsync):
+                        return blacklistedJtis.Add(((TokenBlacklistEntry)args![0]!).Jti);
                     default:
                         return null;
                 }
@@ -476,6 +478,8 @@ public sealed class UserTokenValidatorTests
                         return null;
                     case nameof(IRefreshTokenRepository.FindByTokenAsync):
                         return refreshTokensByHash.GetValueOrDefault(RefreshToken.Hash((string)args![0]!));
+                    case nameof(IRefreshTokenRepository.FindByTokenHashAsync):
+                        return refreshTokensByHash.GetValueOrDefault((string)args![0]!);
                     case nameof(IRefreshTokenRepository.RevokeAsync):
                         refreshTokensByHash.Values.FirstOrDefault(token => token.Id == (Guid)args![0]!)?.Revoke();
                         return null;
@@ -489,6 +493,12 @@ public sealed class UserTokenValidatorTests
                         rotating.Revoke();
                         var replacement = (RefreshToken)args![2]!;
                         refreshTokensByHash[replacement.TokenHash] = replacement;
+                        var marker = TokenBlacklistEntry.Create(
+                            RefreshToken.BuildRotationMarkerJti(rotating.TokenHash),
+                            RefreshToken.RotationMarkerTokenType,
+                            replacement.UserId.ToString(),
+                            replacement.ExpiresAt);
+                        blacklistedJtis.Add(marker.Jti);
                         return replacement;
                     default:
                         return null;

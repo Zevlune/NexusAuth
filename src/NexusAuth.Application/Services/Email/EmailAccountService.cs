@@ -61,7 +61,9 @@ public sealed class EmailAccountService(
     {
         if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(code)) return null;
         var user = await users.FindByEmailAsync(email.Trim(), ct);
-        if (!Eligible(user) || !codes.TryConsume(user!.Email!, "login", Binding(user), code)) return null;
+        if (!Eligible(user)
+            || !await codes.TryConsumeAsync(user!.Email!, "login", Binding(user), code, ct))
+            return null;
         return user;
     }
 
@@ -109,7 +111,7 @@ public sealed class EmailAccountService(
     {
         var user = await users.FindByIdAsync(id, ct) ?? throw new InvalidOperationException("账号不存在。");
         if (!user.IsActive || !policy.CheckUser(user).IsSuccess || string.IsNullOrWhiteSpace(email) ||
-            !codes.TryConsume(email, "verify-email", Binding(user), code))
+            !await codes.TryConsumeAsync(email, "verify-email", Binding(user), code, ct))
             throw new InvalidOperationException("验证码无效、过期或已使用。");
         var other = await users.FindByEmailAsync(email.Trim(), ct);
         if (other is not null && other.Id != id) throw new InvalidOperationException("此邮箱无法绑定。");
@@ -128,11 +130,11 @@ public sealed class EmailAccountService(
         // 中文注释：先校验（但不消费）邮箱验证码，再校验动态码。没有邮箱验证码的人无法触达动态码校验，
         // 也就无法借找回密码接口猜测动态码或恶意触发账号锁定；动态码通过后才真正消费邮箱验证码。
         if (!Eligible(user) || string.IsNullOrWhiteSpace(code)
-            || !codes.TryVerify(user!.Email!, "reset-password", Binding(user), code))
+            || !await codes.TryVerifyAsync(user!.Email!, "reset-password", Binding(user), code, ct))
             throw new InvalidOperationException(ResetFailedMessage);
         if (await totp.IsEnabledAsync(user.Id, ct) && !await ValidateSecondFactorAsync(user.Id, otp, ct))
             throw new InvalidOperationException(ResetFailedMessage);
-        if (!codes.TryConsume(user.Email!, "reset-password", Binding(user), code))
+        if (!await codes.TryConsumeAsync(user.Email!, "reset-password", Binding(user), code, ct))
             throw new InvalidOperationException(ResetFailedMessage);
         user.ChangePassword(password);
         user.InvalidateTokens(DateTimeOffset.UtcNow);

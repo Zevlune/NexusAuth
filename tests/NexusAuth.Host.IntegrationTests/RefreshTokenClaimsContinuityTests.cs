@@ -63,14 +63,14 @@ public sealed class RefreshTokenClaimsContinuityTests
                     : null),
             harness.Service,
             HardeningClientServices.AcceptingAuthorizeRequests(client: client),
-            HardeningProxy.Create<IUserService>((method, _) =>
-                method.Name == nameof(IUserService.FindByIdAsync) ? user : null),
             harness.Policy.Service,
             Options.Create(new JwtOptions
             {
                 Issuer = InMemoryTokenServiceHarness.Issuer,
                 AccessTokenLifetimeMinutes = 60,
-            }));
+            }),
+            new TestGrantExchangeTransaction(HardeningProxy.Create<IUserService>((method, _) =>
+                method.Name == nameof(IUserService.FindByIdAsync) ? user : null)));
         var context = new TokenGrantContext(
             new DefaultHttpContext(),
             new TokenRequest(

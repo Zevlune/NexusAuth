@@ -482,6 +482,18 @@ public class ClientAuthenticationStrategyTests
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
+            if (string.Equals(targetMethod?.Name, nameof(ITokenBlacklistRepository.TryAddAsync), StringComparison.Ordinal)
+                && args is [TokenBlacklistEntry candidate, ..])
+            {
+                lock (State.Entries)
+                {
+                    if (State.Entries.Any(entry => entry.Jti == candidate.Jti))
+                        return Task.FromResult(false);
+                    State.Entries.Add(candidate);
+                    return Task.FromResult(true);
+                }
+            }
+
             if (string.Equals(targetMethod?.Name, nameof(ITokenBlacklistRepository.ExistsActiveAsync), StringComparison.Ordinal)
                 && args is [string jti, DateTimeOffset now, ..])
             {

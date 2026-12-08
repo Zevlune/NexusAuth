@@ -306,7 +306,8 @@ public sealed class OidcClaimsScopeTests : IClassFixture<OidcClaimsScopeTests.Sh
             deviceAuthorizationService: null!,
             sessionService: null!,
             antiforgery: null!,
-            jwtOptions: Options.Create(new JwtOptions { Issuer = InMemoryTokenServiceHarness.Issuer }));
+            jwtOptions: Options.Create(new JwtOptions { Issuer = InMemoryTokenServiceHarness.Issuer }),
+            accessTokenGrantStateValidator: TestAccessTokenGrantStateValidator.Active());
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
         controller.HttpContext.Request.Headers.Authorization = $"Bearer {accessToken}";
 

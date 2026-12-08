@@ -5,10 +5,15 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Microsoft.Net.Http.Headers;
 using NexusAuth.Application.Services.Authorization;
 using NexusAuth.Application.Services.OIDC;
+using NexusAuth.Application.Services.Security;
 using NexusAuth.Application.Users;
 using NexusAuth.Domain.AggregateRoots.Users;
+using NexusAuth.Domain.Entities;
+using NexusAuth.Domain.Repositories;
 using NexusAuth.Host.Controllers;
 using NexusAuth.Shared.OAuth;
 using Xunit;
@@ -24,6 +29,8 @@ public sealed class AuthorizeReauthenticationTests : IClassFixture<AuthorizeReau
     private const string RedirectUri = "https://client.example/callback";
     private readonly IDataProtectionProvider dataProtection = new EphemeralDataProtectionProvider();
     private readonly User user;
+    private readonly InMemoryAuthorizationReauthenticationStore reauthenticationStore = new();
+    private readonly TestBrowser browser = new();
 
     public AuthorizeReauthenticationTests(SharedUser shared)
     {
@@ -59,6 +66,162 @@ public sealed class AuthorizeReauthenticationTests : IClassFixture<AuthorizeReau
     }
 
     [Fact]
+    public async Task Reauthentication_marker_is_consumed_after_issuing_one_authorization_code()
+    {
+        var first = CreateController(
+            Principal(DateTimeOffset.UtcNow.AddHours(-1)),
+            AuthorizeUrl($"prompt={OidcPromptValues.Login}"),
+            out _);
+        var returnUrl = ExtractReturnUrl(Assert.IsType<RedirectResult>(await InvokeAsync(first)).Url);
+        var sessionId = Guid.NewGuid();
+        var freshSession = Principal(DateTimeOffset.UtcNow, sessionId);
+
+        var completed = CreateController(freshSession, returnUrl, out _);
+        var callback = Assert.IsType<RedirectResult>(await InvokeAsync(completed));
+        Assert.Equal("code-123", QueryHelpers.ParseQuery(new Uri(callback.Url).Query)["code"].ToString());
+
+        var replay = CreateController(freshSession, returnUrl, out var replayAuthentication);
+        var replayResult = Assert.IsType<RedirectResult>(await InvokeAsync(replay));
+
+        Assert.StartsWith("/account/login?returnUrl=", replayResult.Url);
+        Assert.Equal(1, replayAuthentication.SignOutCount);
+    }
+
+    [Fact]
+    public async Task Reauthentication_marker_cannot_be_replayed_on_another_authorization_request()
+    {
+        var first = CreateController(
+            Principal(DateTimeOffset.UtcNow.AddHours(-1)),
+            AuthorizeUrl($"prompt={OidcPromptValues.Login}"),
+            out _);
+        var returnUrl = ExtractReturnUrl(Assert.IsType<RedirectResult>(await InvokeAsync(first)).Url);
+        var alteredRequest = returnUrl.Replace("state=state-1", "state=state-2", StringComparison.Ordinal);
+        var replay = CreateController(
+            Principal(DateTimeOffset.UtcNow),
+            alteredRequest,
+            out var authentication);
+
+        var result = Assert.IsType<RedirectResult>(await InvokeAsync(replay));
+
+        Assert.StartsWith("/account/login?returnUrl=", result.Url);
+        Assert.Equal(1, authentication.SignOutCount);
+    }
+
+    [Fact]
+    public async Task Reauthentication_marker_is_bound_to_the_first_session_after_login()
+    {
+        var first = CreateController(
+            Principal(DateTimeOffset.UtcNow.AddHours(-1)),
+            AuthorizeUrl($"prompt={OidcPromptValues.Login}%20{OidcPromptValues.Consent}"),
+            out _);
+        var returnUrl = ExtractReturnUrl(Assert.IsType<RedirectResult>(await InvokeAsync(first)).Url);
+        var consentStore = new InMemoryConsentStore();
+
+        var consent = CreateController(
+            Principal(DateTimeOffset.UtcNow),
+            returnUrl,
+            out _,
+            consentStore: consentStore);
+        Assert.StartsWith("/consent?", Assert.IsType<RedirectResult>(await InvokeAsync(consent)).Url);
+
+        var otherSession = CreateController(
+            Principal(DateTimeOffset.UtcNow),
+            returnUrl,
+            out var authentication,
+            consentStore: consentStore);
+        var result = Assert.IsType<RedirectResult>(await InvokeAsync(otherSession));
+
+        Assert.StartsWith("/account/login?returnUrl=", result.Url);
+        Assert.Equal(1, authentication.SignOutCount);
+    }
+
+    [Fact]
+    public async Task Parallel_prompt_login_transactions_keep_independent_browser_cookies()
+    {
+        var staleSession = Principal(DateTimeOffset.UtcNow.AddHours(-1));
+        var first = CreateController(
+            staleSession,
+            AuthorizeUrl($"prompt={OidcPromptValues.Login}"),
+            out _);
+        var firstReturnUrl = ExtractReturnUrl(
+            Assert.IsType<RedirectResult>(await InvokeAsync(first)).Url);
+
+        var second = CreateController(
+            staleSession,
+            AuthorizeUrl($"prompt={OidcPromptValues.Login}").Replace(
+                "state=state-1",
+                "state=state-2",
+                StringComparison.Ordinal),
+            out _);
+        var secondReturnUrl = ExtractReturnUrl(
+            Assert.IsType<RedirectResult>(await InvokeAsync(second)).Url);
+
+        var freshSession = Principal(DateTimeOffset.UtcNow);
+        var firstCallback = CreateController(freshSession, firstReturnUrl, out _);
+        var firstResponse = Assert.IsType<RedirectResult>(await InvokeAsync(firstCallback));
+        Assert.Equal(
+            "state-1",
+            QueryHelpers.ParseQuery(new Uri(firstResponse.Url).Query)["state"].ToString());
+
+        var secondCallback = CreateController(freshSession, secondReturnUrl, out _);
+        var secondResponse = Assert.IsType<RedirectResult>(await InvokeAsync(secondCallback));
+        Assert.Equal(
+            "state-2",
+            QueryHelpers.ParseQuery(new Uri(secondResponse.Url).Query)["state"].ToString());
+    }
+
+    [Theory]
+    [InlineData("Always", true)]
+    [InlineData("SameAsRequest", false)]
+    public async Task Reauthentication_cookie_honors_host_secure_policy_on_http(
+        string cookieSecurePolicy,
+        bool expectedSecure)
+    {
+        var controller = CreateController(
+            Principal(DateTimeOffset.UtcNow.AddHours(-1)),
+            AuthorizeUrl($"prompt={OidcPromptValues.Login}"),
+            out _,
+            securityOptions: new NexusAuthSecurityOptions
+            {
+                CookieSecurePolicy = cookieSecurePolicy,
+            });
+
+        await InvokeAsync(controller);
+
+        Assert.False(controller.Request.IsHttps);
+        var cookie = Assert.Single(
+                controller.Response.Headers.SetCookie,
+                value => value?.StartsWith("NexusAuth.Reauthentication.", StringComparison.Ordinal) == true)
+            ?? throw new InvalidOperationException("The reauthentication cookie was not issued.");
+        Assert.Equal(
+            expectedSecure,
+            cookie.Contains("; secure", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Marker_prebuilt_in_another_browser_cannot_satisfy_the_victims_session()
+    {
+        var attackerBrowser = new TestBrowser();
+        var anonymous = CreateController(
+            new ClaimsPrincipal(new ClaimsIdentity()),
+            AuthorizeUrl($"prompt={OidcPromptValues.Login}"),
+            out _,
+            browser: attackerBrowser);
+        var returnUrl = ExtractReturnUrl(Assert.IsType<RedirectResult>(await InvokeAsync(anonymous)).Url);
+
+        var victim = CreateController(
+            Principal(DateTimeOffset.UtcNow),
+            returnUrl,
+            out var authentication,
+            browser: new TestBrowser());
+
+        var result = Assert.IsType<RedirectResult>(await InvokeAsync(victim));
+
+        Assert.StartsWith("/account/login?returnUrl=", result.Url);
+        Assert.Equal(1, authentication.SignOutCount);
+    }
+
+    [Fact]
     public async Task Anonymous_prompt_login_request_needs_only_the_first_login()
     {
         var anonymous = CreateController(
@@ -77,15 +240,20 @@ public sealed class AuthorizeReauthenticationTests : IClassFixture<AuthorizeReau
     }
 
     [Fact]
-    public async Task Reauthentication_marker_does_not_satisfy_a_session_older_than_the_marker()
+    public async Task Reauthentication_rejects_a_session_in_the_same_second_created_before_the_transaction()
     {
         var first = CreateController(
             Principal(DateTimeOffset.UtcNow.AddHours(-1)),
             AuthorizeUrl($"prompt={OidcPromptValues.Login}"),
             out _);
         var returnUrl = ExtractReturnUrl(Assert.IsType<RedirectResult>(await InvokeAsync(first)).Url);
+        var authenticatedAt = reauthenticationStore.LatestCreatedAt;
+        var sessionId = Guid.NewGuid();
 
-        var replayWithOldSession = CreateController(Principal(DateTimeOffset.UtcNow.AddHours(-1)), returnUrl, out var authentication);
+        var replayWithOldSession = CreateController(
+            Principal(authenticatedAt, sessionId, authenticatedAt.AddMilliseconds(-200)),
+            returnUrl,
+            out var authentication);
         var result = Assert.IsType<RedirectResult>(await InvokeAsync(replayWithOldSession));
 
         Assert.StartsWith("/account/login?returnUrl=", result.Url);
@@ -118,7 +286,11 @@ public sealed class AuthorizeReauthenticationTests : IClassFixture<AuthorizeReau
         // Cross at least one whole-second boundary so max_age=0 alone can no longer be satisfied.
         await Task.Delay(TimeSpan.FromMilliseconds(1100));
 
-        var withoutMarker = CreateController(Principal(loggedInAt), AuthorizeUrl("max_age=0"), out _);
+        var withoutMarker = CreateController(
+            Principal(loggedInAt),
+            AuthorizeUrl("max_age=0"),
+            out _,
+            browser: new TestBrowser());
         Assert.StartsWith("/account/login?returnUrl=", Assert.IsType<RedirectResult>(await InvokeAsync(withoutMarker)).Url);
 
         var withMarker = CreateController(Principal(loggedInAt), returnUrl, out var authentication);
@@ -153,7 +325,7 @@ public sealed class AuthorizeReauthenticationTests : IClassFixture<AuthorizeReau
     }
 
     [Fact]
-    public async Task Consent_redirect_carries_the_satisfied_reauthentication_marker()
+    public async Task Consent_round_trip_preserves_the_browser_binding_and_consumes_the_marker_once()
     {
         var first = CreateController(
             Principal(DateTimeOffset.UtcNow.AddHours(-1)),
@@ -162,13 +334,26 @@ public sealed class AuthorizeReauthenticationTests : IClassFixture<AuthorizeReau
         var returnUrl = ExtractReturnUrl(Assert.IsType<RedirectResult>(await InvokeAsync(first)).Url);
 
         var store = new InMemoryConsentStore();
-        var second = CreateController(Principal(DateTimeOffset.UtcNow), returnUrl, out _, consentStore: store);
+        var freshSession = Principal(DateTimeOffset.UtcNow);
+        var second = CreateController(freshSession, returnUrl, out _, consentStore: store);
         var consent = Assert.IsType<RedirectResult>(await InvokeAsync(second));
 
         Assert.StartsWith("/consent?", consent.Url);
         var consentQuery = QueryHelpers.ParseQuery(new Uri("https://issuer.example" + consent.Url).Query);
-        var savedQuery = QueryHelpers.ParseQuery(store.GetRequest(consentQuery["id"].ToString()).Query);
+        var consentId = consentQuery["id"].ToString();
+        var savedRequest = store.GetRequest(consentId);
+        Assert.True(await store.ApproveRequestAsync(consentId, user.Id, false, CancellationToken.None));
+        var savedQuery = QueryHelpers.ParseQuery(savedRequest.Query);
         Assert.False(string.IsNullOrWhiteSpace(savedQuery[AuthorizeController.ReauthenticationParameterName]));
+
+        var callbackPath = savedRequest.Query
+            + $"&{AuthorizeController.ConsentParameterName}={Uri.EscapeDataString(consentId)}";
+        var callback = CreateController(freshSession, callbackPath, out _, consentStore: store);
+        var authorizationResponse = Assert.IsType<RedirectResult>(await InvokeAsync(callback));
+
+        Assert.Equal(
+            "code-123",
+            QueryHelpers.ParseQuery(new Uri(authorizationResponse.Url).Query)["code"].ToString());
     }
 
     [Fact]
@@ -193,25 +378,42 @@ public sealed class AuthorizeReauthenticationTests : IClassFixture<AuthorizeReau
         return string.IsNullOrEmpty(extra) ? url : url + "&" + extra;
     }
 
-    private ClaimsPrincipal Principal(DateTimeOffset authenticatedAt) =>
-        new(new ClaimsIdentity(
+    private ClaimsPrincipal Principal(
+        DateTimeOffset authenticatedAt,
+        Guid? sessionId = null,
+        DateTimeOffset? ssoSessionCreatedAt = null)
+    {
+        var resolvedSessionId = sessionId ?? Guid.NewGuid();
+        reauthenticationStore.RegisterSession(
+            user.Id,
+            resolvedSessionId,
+            ssoSessionCreatedAt ?? DateTimeOffset.UtcNow);
+        return new(new ClaimsIdentity(
         [
             new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
             new Claim("auth_time", authenticatedAt.ToUnixTimeSeconds().ToString()),
+            new Claim("sid", resolvedSessionId.ToString()),
         ], AppWebModule.AuthenticationScheme));
+    }
 
     private AuthorizeController CreateController(
         ClaimsPrincipal principal,
         string pathAndQuery,
         out RecordingSignOutAuthenticationService authentication,
         TestSecurityPolicy? policy = null,
-        NexusAuth.Domain.Repositories.IConsentStore? consentStore = null)
+        IConsentStore? consentStore = null,
+        IAuthorizationReauthenticationStore? store = null,
+        TestBrowser? browser = null,
+        NexusAuthSecurityOptions? securityOptions = null)
     {
         authentication = new RecordingSignOutAuthenticationService();
+        var resolvedBrowser = browser ?? this.browser;
         var services = new ServiceCollection()
             .AddSingleton<IAuthenticationService>(authentication)
             .BuildServiceProvider();
         var context = new DefaultHttpContext { RequestServices = services, User = principal };
+        context.Items[typeof(TestBrowser)] = resolvedBrowser;
+        resolvedBrowser.Send(context);
         var uri = new Uri("https://issuer.example" + pathAndQuery);
         context.Request.Path = uri.AbsolutePath;
         context.Request.QueryString = new QueryString(uri.Query);
@@ -230,16 +432,19 @@ public sealed class AuthorizeReauthenticationTests : IClassFixture<AuthorizeReau
             dataProtection,
             users,
             (policy ?? new TestSecurityPolicy()).Service,
-            consentStore: consentStore);
+            consentStore: consentStore,
+            reauthenticationStore: store ?? reauthenticationStore,
+            securityOptions: Options.Create(
+                securityOptions ?? new NexusAuthSecurityOptions()));
         controller.ControllerContext = new ControllerContext { HttpContext = context };
         return controller;
     }
 
-    private static Task<IActionResult> InvokeAsync(AuthorizeController controller)
+    private static async Task<IActionResult> InvokeAsync(AuthorizeController controller)
     {
         var query = controller.Request.Query;
         string? Value(string key) => query.TryGetValue(key, out var value) ? value.ToString() : null;
-        return controller.Authorize(
+        var result = await controller.Authorize(
             Value("response_type"),
             Value("client_id"),
             Value("redirect_uri"),
@@ -252,6 +457,9 @@ public sealed class AuthorizeReauthenticationTests : IClassFixture<AuthorizeReau
             Value("claims"),
             Value("code_challenge"),
             Value("code_challenge_method"));
+        if (controller.HttpContext.Items[typeof(TestBrowser)] is TestBrowser browser)
+            browser.Receive(controller.HttpContext);
+        return result;
     }
 
     private static string ExtractReturnUrl(string loginRedirect)
@@ -260,6 +468,208 @@ public sealed class AuthorizeReauthenticationTests : IClassFixture<AuthorizeReau
         var returnUrl = QueryHelpers.ParseQuery(new Uri("https://issuer.example" + loginRedirect).Query)["returnUrl"].ToString();
         Assert.StartsWith("/connect/authorize?", returnUrl);
         return returnUrl;
+    }
+
+    private sealed class InMemoryAuthorizationReauthenticationStore
+        : IAuthorizationReauthenticationStore
+    {
+        private readonly object gate = new();
+        private readonly Dictionary<string, StoredReauthenticationRequest> requests =
+            new(StringComparer.Ordinal);
+        private readonly Dictionary<Guid, StoredSsoSession> sessions = [];
+        private int nextId;
+
+        public DateTimeOffset LatestCreatedAt { get; private set; }
+
+        public void RegisterSession(
+            Guid userId,
+            Guid sessionId,
+            DateTimeOffset createdAt)
+        {
+            lock (gate)
+            {
+                sessions[sessionId] = new StoredSsoSession(
+                    userId,
+                    createdAt,
+                    DateTimeOffset.UtcNow.AddHours(1));
+            }
+        }
+
+        public Task<AuthorizationReauthenticationRequestCreationResult> CreateRequestAsync(
+            string authorizationRequest,
+            CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            lock (gate)
+            {
+                var id = $"reauth-{++nextId}";
+                var createdAt = DateTimeOffset.UtcNow;
+                var creation = AuthorizationReauthenticationRequest.Create(
+                    authorizationRequest,
+                    createdAt);
+                requests.Add(id, new StoredReauthenticationRequest(
+                    authorizationRequest,
+                    AuthorizationReauthenticationRequest.HashIdentifier(
+                        creation.RawBrowserBindingToken),
+                    createdAt,
+                    createdAt.Add(AuthorizationReauthenticationRequest.Lifetime)));
+                LatestCreatedAt = createdAt;
+                return Task.FromResult(new AuthorizationReauthenticationRequestCreationResult(
+                    creation.Entity,
+                    id,
+                    creation.RawBrowserBindingToken));
+            }
+        }
+
+        public Task<bool> TryBindSessionAsync(
+            string requestId,
+            string authorizationRequest,
+            Guid userId,
+            Guid sessionId,
+            string browserBindingToken,
+            CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            lock (gate)
+            {
+                if (!requests.TryGetValue(requestId, out var request)
+                    || request.ConsumedAt.HasValue
+                    || request.ExpiresAt <= DateTimeOffset.UtcNow
+                    || !string.Equals(
+                        request.AuthorizationRequest,
+                        authorizationRequest,
+                        StringComparison.Ordinal)
+                    || !string.Equals(
+                        request.BrowserBindingHash,
+                        AuthorizationReauthenticationRequest.HashIdentifier(browserBindingToken),
+                        StringComparison.Ordinal)
+                    || !HasNewActiveSession(request, userId, sessionId))
+                {
+                    return Task.FromResult(false);
+                }
+
+                if (!request.UserId.HasValue)
+                {
+                    request.UserId = userId;
+                    request.SessionId = sessionId;
+                    request.BoundAt = DateTimeOffset.UtcNow;
+                    return Task.FromResult(true);
+                }
+
+                return Task.FromResult(
+                    request.UserId == userId
+                    && request.SessionId == sessionId);
+            }
+        }
+
+        public Task<bool> ConsumeAsync(
+            string requestId,
+            string authorizationRequest,
+            Guid userId,
+            Guid sessionId,
+            string browserBindingToken,
+            CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            lock (gate)
+            {
+                if (!requests.TryGetValue(requestId, out var request)
+                    || request.ConsumedAt.HasValue
+                    || request.ExpiresAt <= DateTimeOffset.UtcNow
+                    || request.UserId != userId
+                    || request.SessionId != sessionId
+                    || !string.Equals(
+                        request.BrowserBindingHash,
+                        AuthorizationReauthenticationRequest.HashIdentifier(browserBindingToken),
+                        StringComparison.Ordinal)
+                    || !HasNewActiveSession(request, userId, sessionId)
+                    || !string.Equals(
+                        request.AuthorizationRequest,
+                        authorizationRequest,
+                        StringComparison.Ordinal))
+                {
+                    return Task.FromResult(false);
+                }
+
+                request.ConsumedAt = DateTimeOffset.UtcNow;
+                return Task.FromResult(true);
+            }
+        }
+
+        private bool HasNewActiveSession(
+            StoredReauthenticationRequest request,
+            Guid userId,
+            Guid sessionId)
+        {
+            return sessions.TryGetValue(sessionId, out var session)
+                && session.UserId == userId
+                && session.CreatedAt > request.CreatedAt
+                && session.RevokedAt is null
+                && session.ExpiresAt > DateTimeOffset.UtcNow;
+        }
+
+        private sealed class StoredReauthenticationRequest(
+            string authorizationRequest,
+            string browserBindingHash,
+            DateTimeOffset createdAt,
+            DateTimeOffset expiresAt)
+        {
+            public string AuthorizationRequest { get; } = authorizationRequest;
+
+            public string BrowserBindingHash { get; } = browserBindingHash;
+
+            public DateTimeOffset CreatedAt { get; } = createdAt;
+
+            public DateTimeOffset ExpiresAt { get; } = expiresAt;
+
+            public Guid? UserId { get; set; }
+
+            public Guid? SessionId { get; set; }
+
+            public DateTimeOffset? BoundAt { get; set; }
+
+            public DateTimeOffset? ConsumedAt { get; set; }
+        }
+
+        private sealed record StoredSsoSession(
+            Guid UserId,
+            DateTimeOffset CreatedAt,
+            DateTimeOffset ExpiresAt,
+            DateTimeOffset? RevokedAt = null);
+    }
+
+    private sealed class TestBrowser
+    {
+        private readonly Dictionary<string, string> cookies = new(StringComparer.Ordinal);
+
+        public void Send(HttpContext context)
+        {
+            if (cookies.Count > 0)
+            {
+                context.Request.Headers.Cookie = string.Join(
+                    "; ",
+                    cookies.Select(pair => $"{pair.Key}={pair.Value}"));
+            }
+        }
+
+        public void Receive(HttpContext context)
+        {
+            var values = context.Response.Headers.SetCookie;
+            foreach (var value in values)
+            {
+                var cookie = SetCookieHeaderValue.Parse(value);
+                var name = cookie.Name.ToString();
+                if (cookie.Expires.HasValue && cookie.Expires.Value <= DateTimeOffset.UtcNow
+                    || cookie.MaxAge.HasValue && cookie.MaxAge.Value <= TimeSpan.Zero)
+                {
+                    cookies.Remove(name);
+                }
+                else
+                {
+                    cookies[name] = cookie.Value.ToString();
+                }
+            }
+        }
     }
 
     public sealed class SharedUser

@@ -21,7 +21,9 @@ public sealed record AuthenticationDataCleanupResult(
     int WebAuthnChallenges,
     int SsoSessions,
     int LoginAuditLogs,
-    int ConsentRequests = 0)
+    int ConsentRequests = 0,
+    int AuthorizationReauthenticationRequests = 0,
+    int EmailVerificationChallenges = 0)
 {
     public int Total => AuthorizationCodes
         + RefreshTokens
@@ -30,5 +32,7 @@ public sealed record AuthenticationDataCleanupResult(
         + WebAuthnChallenges
         + SsoSessions
         + LoginAuditLogs
-        + ConsentRequests;
+        + ConsentRequests
+        + AuthorizationReauthenticationRequests
+        + EmailVerificationChallenges;
 }

@@ -144,15 +144,25 @@ public sealed class ConsentStore(IUnitOfWork unitOfWork) : IConsentStore
         ArgumentException.ThrowIfNullOrWhiteSpace(clientId);
 
         var grant = ConsentGrant.Create(userId, clientId, scope, claims);
-        await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
-            INSERT INTO nexusauth.consent_grants
-                (id, user_id, client_id, scope_normalized, claims, claims_match_key, created_at)
-            VALUES
-                ({grant.Id}, {grant.UserId}, {grant.ClientId}, {grant.ScopeNormalized},
-                    {grant.Claims}, {grant.ClaimsMatchKey}, {grant.CreatedAt})
-            ON CONFLICT (user_id, client_id, scope_normalized, claims_match_key)
-            DO NOTHING;
-            """, ct);
+        // Lock the user until the insert completes. User deletion takes the same
+        // row lock and removes grants in its transaction, preventing orphaned
+        // records without a database foreign key.
+        var users = await dbContext.Database.SqlQuery<int>($"""
+            WITH locked_user AS MATERIALIZED (
+                SELECT id FROM nexusauth.users WHERE id = {grant.UserId} FOR UPDATE
+            ), inserted AS (
+                INSERT INTO nexusauth.consent_grants
+                    (id, user_id, client_id, scope_normalized, claims, claims_match_key, created_at)
+                SELECT {grant.Id}, id, {grant.ClientId}, {grant.ScopeNormalized},
+                    {grant.Claims}, {grant.ClaimsMatchKey}, {grant.CreatedAt}
+                FROM locked_user
+                ON CONFLICT (user_id, client_id, scope_normalized, claims_match_key)
+                DO NOTHING
+            )
+            SELECT count(*)::integer AS "Value" FROM locked_user
+            """).ToListAsync(ct);
+        if (users.Single() == 0)
+            throw new InvalidOperationException("Cannot save a consent grant for a missing user.");
     }
 
     public async Task<IReadOnlyList<ConsentGrantState>> ListGrantsAsync(
@@ -188,4 +198,5 @@ public sealed class ConsentStore(IUnitOfWork unitOfWork) : IConsentStore
             .Where(grant => grant.UserId == userId && grant.ClientId == clientId)
             .ExecuteDeleteAsync(ct);
     }
+
 }

@@ -147,6 +147,23 @@ docker compose exec -T db \
 
 升级只增加存储位置，不能还原历史数据。升级前已经签发的 refresh token 在原授权时没有保存 claims 请求，升级后仍为 `NULL`；Host 不会也无法回填授权时的 `claims` 参数或其 `value`/`values` 约束。依赖这些约束的客户端应重新走授权流程，取得带有 claims 快照的新 refresh token。
 
+#### 邮箱验证码挑战状态升级
+
+本版本将邮箱验证码挑战、失败次数和一次性消费状态保存到 PostgreSQL。全新数据库由当前 `production-init.sql` 直接创建 `nexusauth.email_verification_challenges` 表；已有数据库必须在启动升级后的 Host 前先备份数据并核对目标库，然后开启 `ON_ERROR_STOP=1` 执行：
+
+```bash
+docker compose exec -T db \
+  psql --username nexusauth --dbname nexusauth \
+  --set ON_ERROR_STOP=1 \
+  < database/migrations/20261205_01_email_verification_state.sql
+```
+
+迁移文件为 [`database/migrations/20261205_01_email_verification_state.sql`](../database/migrations/20261205_01_email_verification_state.sql)，是只新增验证码挑战表和相关索引的增量迁移，可重复执行。迁移不会创建或删除历史 `nexusauth.email_verification_rate_limits` 表；已有该表的数据库会保留其中数据，新版本不再读取、写入或清理该表。所有提供邮箱验证码服务的实例都必须升级并连接同一数据库及 `nexusauth` schema；切换期间不要混跑旧的进程内存验证码版本和新的数据库挑战版本。各实例应通过 NTP 等方式保持系统时间同步，因为挑战到期时间按应用提供的 UTC 时间计算。运行时数据库账号需要验证码挑战表的常规 DML 与清理删除权限；执行迁移或初始化还需要在 `nexusauth` schema 中创建表和索引的权限。
+
+本次迁移不需要新增 SMTP 配置。发送冷却仍按 `Smtp:VerificationCodeCooldownSeconds` 配置，默认 60 秒；每封邮箱每小时最多发送 10 封的限制由当前 Host 进程内存维护，两种限制均不跨节点共享，重启后清零。
+
+Host 的认证数据清理会随 `DataRetention` 配置运行：默认每 5 分钟批量删除已过期验证码挑战。关闭 `DataRetention:Enabled` 会停止这项清理。历史邮箱限流表不会由新版本自动清理或删除。
+
 ### 2.4 从源码运行 Host
 
 先只启动数据库：
@@ -234,7 +251,10 @@ SMTP 配置在 [`src/NexusAuth.Shared/Email/SmtpOptions.cs`](../src/NexusAuth.Sh
 - 默认冷却 60 秒，默认有效期 5 分钟；
 - 每个邮箱每小时最多发送 10 封；
 - 单个验证码最多允许 5 次错误尝试；
-- 验证码和限流状态存放在进程内存中，重启会丢失；多实例部署当前不能共享这些状态。
+- 验证码挑战、失败次数和一次性消费状态存放在 PostgreSQL，并由使用同一数据库及 `nexusauth` schema 的实例共享；服务重启不会丢失这些状态。
+- 发送冷却按 `Smtp:VerificationCodeCooldownSeconds` 配置，默认 60 秒；每个 Host 进程对每个邮箱每小时最多发送 10 封。两者都只保存在进程内存中，节点间不共享，重启后清零。
+
+已有数据库必须按 2.3 节执行邮箱验证码挑战状态迁移。本次变更不增加 SMTP 配置，现有冷却、有效期配置和用户流程保持不变。多实例需要全局发送限流时，应在网关或专门的共享限流组件实施。
 
 ### 3.5 JWT 签名和密钥轮换
 
@@ -1097,7 +1117,7 @@ Host 在 [`src/NexusAuth.Host/AppWebModule.cs`](../src/NexusAuth.Host/AppWebModu
 | `/connect/revocation` | 60 |
 | `/device` | 30 |
 
-限流是按实例内存执行的。多实例部署需要反向代理层或分布式限流来获得全局限流效果。
+Host 的端点 token bucket 和邮箱验证码发送限流均按实例内存执行。多实例部署需要反向代理层、网关或专门的共享限流组件才能获得全局效果。验证码挑战中的失败次数和一次性消费状态仍存储在 PostgreSQL，并由连接同一数据库及 `nexusauth` schema 的实例共享。
 
 安全策略配置：
 
@@ -1131,7 +1151,7 @@ Host 在 [`src/NexusAuth.Host/AppWebModule.cs`](../src/NexusAuth.Host/AppWebModu
    - 检查 `ConnectionStrings:Default`、数据库主机、端口、用户、密码和 `Search Path=nexusauth`。
 
 5. 数据库表不存在。
-   - 检查是否对实际数据库执行了 `production-init.sql`，不要期待应用自动迁移。
+   - 新库检查是否执行了 `production-init.sql`；已有库检查是否执行了当前版本的迁移，不要期待应用自动迁移。
 
 ### 10.2 登录或 Cookie 异常
 
@@ -1148,7 +1168,9 @@ Host 在 [`src/NexusAuth.Host/AppWebModule.cs`](../src/NexusAuth.Host/AppWebModu
 - 检查同一用途、同一账号、同一密码版本是否已有未过期验证码。
 - 检查是否达到每小时 10 封的发送上限。
 - 检查验证码是否已输入错误 5 次；错误次数达到上限后验证码会失效。
-- 确认 Host 重启后旧验证码是否已丢失，或是否存在多个 Host 实例。
+- 确认需要共享验证码挑战状态的 Host 实例已升级并连接同一数据库及 `nexusauth` schema，且已有数据库已执行 `database/migrations/20261205_01_email_verification_state.sql`。
+- 确认验证码尚未被其他实例成功消费；一次性消费与失败次数在 PostgreSQL 中共享。
+- 邮箱发送冷却和每小时 10 封额度仅属于当前 Host 进程；请求分散到多个实例时，各节点分别计数，重启后清零。需要全局限制时，检查网关或专门的共享限流组件。
 
 ### 10.4 OAuth / OIDC 问题
 
@@ -1176,11 +1198,11 @@ Host 在 [`src/NexusAuth.Host/AppWebModule.cs`](../src/NexusAuth.Host/AppWebModu
 5. 持久化并备份 Data Protection key ring；多副本共享同一 key ring。
 6. 配置真实的 SMTP；不要把授权码写入镜像、仓库或普通配置文件。
 7. 覆盖 `BootstrapAdmin` 的用户名和密码；已有管理员密码不会被配置自动重置。
-8. 使用独立数据库账号、强密码和受控网络，并预先执行当前 schema；已有数据库升级时先执行 `refresh-token-claims-upgrade.sql` 和 `sso-session-epoch-upgrade.sql`。Host 不代替迁移工具。
+8. 使用独立数据库账号、强密码和受控网络，并预先执行当前 schema；已有数据库升级时先执行 `refresh-token-claims-upgrade.sql`、`sso-session-epoch-upgrade.sql` 和 `database/migrations/20261205_01_email_verification_state.sql`。运行时账号需要邮箱验证码挑战表的常规 DML 权限，迁移/初始化账号需要 `nexusauth` schema 的建表和建索引权限。Host 不代替迁移工具。
 9. 在反向代理后只信任明确的代理 IP 或 CIDR，代理入口覆盖客户端转发头。
 10. 使用 HTTPS、受控日志目录、日志轮转和集中日志采集。
 11. 为 SCIM 和 Open API 分别使用最小权限凭证，定期轮换和撤销。
-12. 多实例部署前，确认邮箱验证码、滑块验证码状态和限流策略是否需要迁移到共享存储或网关层。
+12. 多实例部署前，确认需要共享验证码挑战状态的实例已升级并连接同一数据库及 `nexusauth` schema，且未与旧的进程内存验证码版本混跑；滑块验证码状态、入口限流和邮箱验证码发送限流的全局控制需由网关或专门的共享限流组件提供。
 
 ## 12. 源码核对索引
 
@@ -1192,7 +1214,7 @@ Host 在 [`src/NexusAuth.Host/AppWebModule.cs`](../src/NexusAuth.Host/AppWebModu
 - Host 开发配置：[`src/NexusAuth.Host/appsettings.Development.json`](../src/NexusAuth.Host/appsettings.Development.json)
 - 启动 profile：[`src/NexusAuth.Host/Properties/launchSettings.json`](../src/NexusAuth.Host/Properties/launchSettings.json)
 - Compose：[`docker-compose.yml`](../docker-compose.yml)
-- 数据库初始化和升级：[`docker/postgres-init.sh`](../docker/postgres-init.sh)、[`production-init.sql`](../production-init.sql)、[`refresh-token-claims-upgrade.sql`](../refresh-token-claims-upgrade.sql)、[`sso-session-epoch-upgrade.sql`](../sso-session-epoch-upgrade.sql)
+- 数据库初始化和升级：[`docker/postgres-init.sh`](../docker/postgres-init.sh)、[`production-init.sql`](../production-init.sql)、[`refresh-token-claims-upgrade.sql`](../refresh-token-claims-upgrade.sql)、[`sso-session-epoch-upgrade.sql`](../sso-session-epoch-upgrade.sql)、[`20261205_01_email_verification_state.sql`](../database/migrations/20261205_01_email_verification_state.sql)
 - 管理员初始化：[`src/NexusAuth.Host/BootstrapAdminHostedService.cs`](../src/NexusAuth.Host/BootstrapAdminHostedService.cs)
 - 邮箱实现：[`src/NexusAuth.Application/Services/Email/EmailAccountService.cs`](../src/NexusAuth.Application/Services/Email/EmailAccountService.cs)、[`EmailVerificationCodeService.cs`](../src/NexusAuth.Application/Services/Email/EmailVerificationCodeService.cs)
 - SMTP 选项和校验：[`src/NexusAuth.Shared/Email/SmtpOptions.cs`](../src/NexusAuth.Shared/Email/SmtpOptions.cs)
@@ -1217,6 +1239,6 @@ Host 在 [`src/NexusAuth.Host/AppWebModule.cs`](../src/NexusAuth.Host/AppWebModu
 - `private_key_jwt` 当前只读取已登记的 JWK Set，不远程下载 `JwksUri`。
 - OIDC 只支持授权码流程，不支持隐式、混合、`request` 或 `request_uri`。
 - SCIM 只实现 User resource，过滤字段有限，不提供 Group。
-- 邮箱验证码和限流状态是进程内存状态，多实例部署需要额外的共享存储或网关能力。
+- 邮箱验证码挑战、失败次数和一次性消费状态使用共享 PostgreSQL；Host 的入口 token bucket、邮箱发送冷却和每小时 10 封额度均按实例内存执行，多实例需要网关或专门的共享限流组件获得全局效果。
 - 只做本地验签的资源服务可能无法立即感知撤销；需要 introspection 或 token epoch 检查。
 - Workbench 和 Host 共用数据库和部分 Application/Persistence 代码，但仍是两套应用，部署和排错不能混在一起。

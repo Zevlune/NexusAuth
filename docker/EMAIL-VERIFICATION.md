@@ -31,7 +31,7 @@ Host 从 `appsettings.json` 的 `Smtp` 节点读取邮件参数，再使用 `app
 
 支持 QQ、163 及其他标准 SMTP 服务商；安全模式只允许 `SslOnConnect` 或 `StartTls`，端口应按邮件服务商要求配置。收件地址不能替代发件账号与授权码。`VerificationCodeCooldownSeconds` 是按钮倒计时和后端发送间隔，单位秒，范围 1～3600；`VerificationCodeLifetimeMinutes` 是验证码有效期，单位分钟，范围 1～60。冷却不得超过验证码有效期。
 
-镜像会包含构建时发布目录中的配置文件。生产部署可把实际配置只读挂载到 `/app`，并让文件名与 `ASPNETCORE_ENVIRONMENT` 一致。修改配置后重启容器；如果配置被构建进镜像，则先重新构建镜像。已有验证码的到期时间和已开始的冷却不会因修改配置而延长或缩短。
+镜像会包含构建时发布目录中的配置文件。生产部署可把实际配置只读挂载到 `/app`，并让文件名与 `ASPNETCORE_ENVIRONMENT` 一致。修改配置后重启容器；如果配置被构建进镜像，则先重新构建镜像。已有验证码的到期时间不会因修改配置而延长或缩短。
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d sso
@@ -43,7 +43,7 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml up -d sso
 
 `NexusAuth.Shared.Email` 提供 `IEmailSender`、SMTP 配置和 MailKit SMTP 实现及 `AddNexusAuthSmtp(configuration)` 注册入口；`NexusAuth.Application.Services.Email` 提供验证码发送/消费服务、邮箱账号业务及 `AddNexusAuthEmail(configuration)` 注册入口（内部注册 Shared 发信能力）。Host 和 Workbench API 均注册了通用邮件能力，其他业务服务可注入 `IEmailSender` 发送通知或密码重置邮件，不依赖 Host 页面项目。
 
-Workbench 是独立进程，不受 Host 的 `appsettings*.json` 或本次 Host SMTP 环境变量清理影响。它需在自己的配置中设置 `Smtp`，也可以继续使用 Workbench 自身的 SMTP 环境变量；注册服务不等于启用发信。管理员密码重置仍通过已有权限校验后的业务入口执行。验证码缓存目前属于各进程，若后台发出的验证码需要在 Host 校验，需要先接入共享存储，不能直接用两个进程各自的内存缓存。
+Workbench 是独立进程，不受 Host 的 `appsettings*.json` 或本次 Host SMTP 环境变量清理影响。它需在自己的配置中设置 `Smtp`，也可以继续使用 Workbench 自身的 SMTP 环境变量；注册服务不等于启用发信。管理员密码重置仍通过已有权限校验后的业务入口执行。邮箱验证码挑战、失败次数和一次性消费状态存储在 PostgreSQL，由连接同一数据库及 `nexusauth` schema 的验证码服务实例共享。每个 Host 进程独立在内存中维护邮箱发送冷却和每小时 10 封额度，节点间不共享，重启后清零；多实例部署若要求全局发送限流，需由反向代理、网关或专门的共享限流组件实现。
 
 ## 发送日志
 
@@ -53,10 +53,26 @@ Compose 查看：`docker compose logs --tail=200 sso`。默认文件日志在容
 
 ## 数据库升级
 
-1.0.3 不再使用或映射邮箱验证时间字段，直接使用已有 `email` 字段，旧数据库无需增加字段。已有邮箱视为绑定邮箱，登录和找回密码仍必须验证邮件验证码。
+全新数据库直接执行当前 [`production-init.sql`](../production-init.sql)，其中已包含共享邮箱验证码挑战表，不需要再单独执行迁移。
 
-如果曾在 1.0.2 中添加过验证时间字段，待所有服务升级后，可执行 `docker/002-email-verification.sql` 清理；未加过该字段的数据库无需执行任何升级 SQL。
+已有数据库必须在启动升级后的版本前先备份并核对连接目标，然后开启 `ON_ERROR_STOP=1` 执行 [`20261205_01_email_verification_state.sql`](../database/migrations/20261205_01_email_verification_state.sql)：
 
-验证码六位、单次使用、最多五次错误，每小时最多10封。默认有效期5分钟、发送冷却60秒，均由上述配置决定。发送按钮倒计时并禁用，刷新、切换页面和同浏览器其他标签页继续计时。同用途、同账号密码版本存在未过期且未失效的验证码时，冷却结束后也不会重复发送或替换原验证码；请使用已有验证码，过期后才可重新发送。个人中心显示具体拒绝原因；匿名入口统一提示已发送或存在有效验证码，避免暴露账号存在性。验证码按用途和账号密码版本隔离，验证码登录/绑定/找回不能互换，修改密码使原验证码失效。匿名发送与登录保留图片验证、CSRF 校验和 IP 限流。
+```bash
+psql --host=127.0.0.1 --port=5432 --username=YOUR_DATABASE_USER \
+  --dbname=nexusauth --set=ON_ERROR_STOP=1 \
+  --file=database/migrations/20261205_01_email_verification_state.sql
+```
 
-当前验证码与限流状态存储在单实例内存缓存。服务重启后旧验证码失效；多实例部署时需要共享存储和原子消费，当前本地 Compose 是单实例。
+该迁移是增量迁移，只新增 `nexusauth.email_verification_challenges` 表及相关索引，可重复执行。迁移不会创建或删除历史 `nexusauth.email_verification_rate_limits` 表；已有该表的数据库会保留其中数据，新版本不再读取、写入或清理该表。所有提供邮箱验证码服务的实例都必须升级并连接同一数据库及 `nexusauth` schema；切换期间不要同时运行旧的进程内存验证码版本和新的数据库挑战版本。各实例应通过 NTP 等方式保持系统时间同步，因为挑战到期时间按应用提供的 UTC 时间计算。运行时数据库账号需要验证码挑战表的常规 DML 与清理删除权限；执行迁移或初始化还需要在 `nexusauth` schema 中创建表和索引的权限。
+
+本次状态迁移不增加 SMTP 配置。发送冷却仍按 `Smtp:VerificationCodeCooldownSeconds` 配置，默认 60 秒；每封邮箱每小时最多发送 10 封的限制由当前 Host 进程内存维护，两种限制均不跨节点共享，重启后清零。
+
+Host 的周期认证数据清理会删除已过期验证码挑战。清理默认每 5 分钟运行；关闭 `DataRetention:Enabled` 会停止这项清理。历史邮箱限流表不会由新版本自动清理或删除。
+
+1.0.3 不再使用或映射邮箱验证时间字段，直接使用已有 `email` 字段。已有邮箱视为绑定邮箱，登录和找回密码仍必须验证邮件验证码。
+
+如果曾在 1.0.2 中添加过验证时间字段，待所有服务升级后，可执行 `docker/002-email-verification.sql` 清理；这不会替代上面的邮箱验证码状态迁移。
+
+验证码六位、单次使用、最多五次错误。发送冷却默认 60 秒并由 `Smtp:VerificationCodeCooldownSeconds` 配置，每个 Host 进程对每个邮箱每小时最多发送 10 封；这些发送限流状态只存在于当前进程内存，节点间不共享，重启后清零。验证码默认有效期 5 分钟。发送按钮倒计时并禁用，刷新、切换页面和同浏览器其他标签页继续计时。同用途、同账号密码版本存在未过期且未失效的验证码时，冷却结束后也不会重复发送或替换原验证码；请使用已有验证码，过期后才可重新发送。个人中心显示具体拒绝原因；匿名入口统一提示已发送或存在有效验证码，避免暴露账号存在性。验证码按用途和账号密码版本隔离，验证码登录/绑定/找回不能互换，修改密码使原验证码失效。匿名发送与登录保留图片验证、CSRF 校验和 IP 限流。多实例需要全局发送限流时，应在网关或专门的共享限流组件实施。
+
+验证码挑战、失败次数和一次性消费状态存储在 PostgreSQL，并由使用同一数据库及 `nexusauth` schema 的实例共享。服务重启不会丢失这些状态，多实例可原子消费验证码。发送冷却和每小时额度属于 Host 进程内状态，节点间不共享，重启后失效。

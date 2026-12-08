@@ -2,8 +2,10 @@ using Luck.AppModule;
 using Luck.AutoDependencyInjection;
 using Luck.Framework.Infrastructure;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using NexusAuth.Application.Services.Email;
+using NexusAuth.Application.Services.Tokens;
 using NexusAuth.Persistence;
 using NexusAuth.Workbench.Api.Authentication;
 using NexusAuth.Workbench.Api.Authorization;
@@ -25,6 +27,7 @@ public class WorkbenchApiModule : LuckAppModule
 
         services.AddNexusAuthEmail(configuration);
         ConfigureSecurity(services, configuration);
+        services.TryAddScoped<IAccessTokenGrantStateValidator, AccessTokenGrantStateValidator>();
         services.AddWorkbenchAuthentication(configuration);
         services.AddWorkbenchAuthorization();
         ConfigureBootstrap(services, configuration);
