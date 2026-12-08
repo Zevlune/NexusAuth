@@ -166,6 +166,7 @@ public sealed class RequiredMfaEnrollmentTests
 
     private sealed class Harness : IDisposable
     {
+        private readonly SyntheticHostWebApplicationFactory baseFactory;
         private readonly User user = User.Create("alice", "Correct-password!42", "Alice", "alice@example.test");
         public int SignIns { get; private set; }
         public int Enrollments { get; private set; }
@@ -178,7 +179,8 @@ public sealed class RequiredMfaEnrollmentTests
 
         public Harness()
         {
-            Factory = new WebApplicationFactory<AppWebModule>().WithWebHostBuilder(builder => builder
+            baseFactory = new SyntheticHostWebApplicationFactory();
+            Factory = baseFactory.WithWebHostBuilder(builder => builder
                 .UseEnvironment("Development")
                 .UseTestSetting("SelfRegistration:Enabled", "true")
                 .UseTestSetting("SliderCaptcha:Enabled", "false")
@@ -227,6 +229,10 @@ public sealed class RequiredMfaEnrollmentTests
             return ConfirmSucceeds;
         }
         private static TotpEnrollment Enrollment() => new(Guid.NewGuid(), "protected-test-secret", "TESTKEY", "otpauth://totp/NexusAuth:alice?secret=TESTKEY");
-        public void Dispose() => Factory.Dispose();
+        public void Dispose()
+        {
+            Factory.Dispose();
+            baseFactory.Dispose();
+        }
     }
 }

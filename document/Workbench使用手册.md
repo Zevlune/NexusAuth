@@ -116,14 +116,15 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
 
 浏览器访问 `http://localhost:5560`。Dashboard 的 Nginx（`admin/src/NexusAuth.Workbench.Dashboard/nginx.conf`）把 `/api` 和 `/signin-oidc` 转发到 `http://admin-api:8080`，其余路径回退到 `index.html`。因此对外的 OIDC 回调是 `http://localhost:5560/signin-oidc`，真正处理它的是 Workbench API，`admin-api` 本身不需要对外暴露端口。
 
-根 `docker-compose.yml` 只向 `admin-api` 注入 `ASPNETCORE_ENVIRONMENT` 和 `TZ`，业务配置全部来自 JSON 文件：
+根 `docker-compose.yml` 向 `admin-api` 注入启动环境、数据库连接和 Workbench 客户端密钥，其余业务配置来自 JSON 文件：
 
-- 默认把 `docker/workbench.appsettings.json` 只读挂到 `/app/appsettings.${ASPNETCORE_ENVIRONMENT:-Production}.json`。这是生产安全样例，`Auth:Authority` 和 `Auth:ClientSecret` 留空，数据库密码为占位值；复制为私有文件并填写后才能启动；
+- `ConnectionStrings__Default` 从 `NEXUSAUTH_DATABASE_CONNECTION_STRING` 注入，`Auth__ClientSecret` 从 `NEXUSAUTH_WORKBENCH_CLIENT_SECRET` 注入。这两项由未提交的私有 `.env` 或等价密钥注入机制提供，Compose 不提供默认值；
+- 默认把 `docker/workbench.appsettings.json` 只读挂到 `/app/appsettings.${ASPNETCORE_ENVIRONMENT:-Production}.json`。这是生产安全样例，`Auth:Authority` 和 `Auth:ClientSecret` 留空，数据库密码为占位值；复制为私有文件并填写后才能启动。容器内的 `Auth__ClientSecret` 会覆盖 JSON 同名值；
 - `NEXUSAUTH_WORKBENCH_APPSETTINGS_FILE` 只选择要挂载的 JSON 路径，是 Compose 插值变量，不注入应用容器；需要自定义部署文件时只替换这一项；
 - `docker-compose.local.yml` 把该变量切换为 `./docker/workbench.local.appsettings.json`。本地文件单独提供 HTTP Authority `http://localhost:5100`、回调 `http://localhost:5560/signin-oidc`、登出回调 `http://localhost:5560/`、开发密钥和开发数据库连接，只用于隔离的本地预览；
-- 不把真实密钥写入仓库模板、`deploy/direct/workbench.env.example` 或 Compose `environment`。生产密钥应生成后放入私有配置文件，并与 Host 中该客户端的密钥一致（见 [6.2](#62-自身-bootstrap-登记了什么)）。
+- 不把真实密钥字面量写入仓库模板或 Compose YAML。使用私有的 `.env` 或受控密钥注入；Bootstrap 启动时会比较数据库中的客户端密钥与 `Auth:ClientSecret`，不一致时同步替换共享密钥哈希，因此轮换 `NEXUSAUTH_WORKBENCH_CLIENT_SECRET` 后重启 `admin-api` 即可完成客户端密钥同步（见 [6.2](#62-自身-bootstrap-登记了什么)）。
 
-`deploy/direct/workbench.env.example` 只列出 ASP.NET Core 宿主环境与监听地址等启动参数，不承载 Workbench 业务配置。框架原生环境变量和命令行参数仍然可用，但当前部署流程以环境 JSON 为准。
+`deploy/direct/workbench.env.example` 只列出 ASP.NET Core 宿主环境与监听地址等启动参数。根 Compose 明确使用 `NEXUSAUTH_DATABASE_CONNECTION_STRING` 和 `NEXUSAUTH_WORKBENCH_CLIENT_SECRET` 注入上述两个业务配置项，其他业务配置仍以环境 JSON 为主。
 
 ### 3.2 拆分启动
 
@@ -693,7 +694,7 @@ Dashboard 的 `npm run build` 先跑 `tsc -b` 再跑 Vite build，没有单独�
 - 无头调用方使用的客户端 ID 默认必须等于 `Auth:ClientId`，其他可信客户端要显式加入 `Auth:AllowedBearerClientIds`。不要让任意客户端仅凭能签发 access token 就获得 Workbench 管理权限。
 - 多副本共享 Data Protection key ring；默认内存 flow 必须使用粘性路由，或将 `Auth:FlowState:Provider` 设为 `Redis` 并使用共享的 Redis 配置。数据库使用持久卷并备份。
 - `/api` 与 `/signin-oidc` 在应用侧强制 `no-store`，反向代理也应为这两个路径禁用响应缓存。
-- 不提交或在镜像里固化真实 `ClientSecret`；生产只挂载私有 `appsettings.Production.json`，不使用 `docker/workbench.local.appsettings.json` 或仓库内置开发值，也不执行 `demo/seed.sql`。
+- 不提交或在镜像里固化真实 `ClientSecret`；生产独立部署使用私有 `appsettings.Production.json`，Compose 使用私有环境变量提供密钥；不使用 `docker/workbench.local.appsettings.json` 或仓库内置开发值，也不执行 `demo/seed.sql`。
 
 ## 12. 排错
 

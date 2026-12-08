@@ -4,7 +4,7 @@ services:
     environment:
       TZ: Asia/Shanghai
       POSTGRES_USER: ${POSTGRES_USER:-nexusauth}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexusauth_dev_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your private environment}
       POSTGRES_DB: postgres
     volumes:
       - nexusauth-db-data:/var/lib/postgresql/data
@@ -27,6 +27,8 @@ services:
     environment:
       TZ: Asia/Shanghai
       ASPNETCORE_ENVIRONMENT: ${NEXUSAUTH_SSO_ENVIRONMENT:-Development}
+      ConnectionStrings__Default: ${NEXUSAUTH_DATABASE_CONNECTION_STRING:?Set NEXUSAUTH_DATABASE_CONNECTION_STRING}
+      Jwt__SigningPassword: ${NEXUSAUTH_SIGNING_PASSWORD:?Set NEXUSAUTH_SIGNING_PASSWORD}
     volumes:
       - ${NEXUSAUTH_HOST_APPSETTINGS_FILE:-./docker/host.appsettings.json}:/app/appsettings.${NEXUSAUTH_SSO_ENVIRONMENT:-Development}.json:ro
       - nexusauth-signing-key:/app/App_Data
@@ -52,6 +54,8 @@ services:
     environment:
       TZ: Asia/Shanghai
       ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ConnectionStrings__Default: ${NEXUSAUTH_DATABASE_CONNECTION_STRING:?Set NEXUSAUTH_DATABASE_CONNECTION_STRING}
+      Auth__ClientSecret: ${NEXUSAUTH_WORKBENCH_CLIENT_SECRET:?Set NEXUSAUTH_WORKBENCH_CLIENT_SECRET}
     depends_on:
       db:
         condition: service_healthy

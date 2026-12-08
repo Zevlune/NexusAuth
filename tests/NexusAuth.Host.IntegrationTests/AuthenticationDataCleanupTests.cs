@@ -21,7 +21,8 @@ public sealed class AuthenticationDataCleanupTests
     {
         // client_assertion replay protection relies on the jti row outliving the
         // assertion's clock skew; a zero-day retention could delete it inside that window.
-        using var factory = new WebApplicationFactory<AppWebModule>().WithWebHostBuilder(builder => builder
+        using var baseFactory = new SyntheticHostWebApplicationFactory();
+        using var factory = baseFactory.WithWebHostBuilder(builder => builder
             .UseEnvironment("Development")
             .UseTestSetting("DataRetention:ExpiredDataRetentionDays", days));
 

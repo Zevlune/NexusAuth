@@ -31,10 +31,11 @@ Host 的业务配置按以下顺序合并，后者覆盖前者的同名键：
 
 1. Host 内容根目录下的 [`appsettings.json`](appsettings.json)。
 2. 同目录下的 `appsettings.{环境名}.json`，例如 [`appsettings.Development.json`](appsettings.Development.json) 或自行创建的 `appsettings.Production.json`。
+3. 仅 `ConnectionStrings__Default`、`Jwt__SigningPassword`、`Jwt__SigningPath` 三个进程环境变量。
 
 [`Program.cs`](Program.cs) 会清空默认配置源，再加入上述两个 JSON 文件。因此：
 
-- `ConnectionStrings__Default`、`Jwt__Issuer`、`Smtp__Password` 等环境变量不会覆盖 Host 的业务配置；`NEXUSAUTH_*` 同样不是 Host 业务配置源。
+- 只有 `ConnectionStrings__Default`、`Jwt__SigningPassword` 和 `Jwt__SigningPath` 会从环境覆盖 JSON。`Jwt__Issuer`、`Smtp__Password` 等其他环境变量不会覆盖 Host 的业务配置；`NEXUSAUTH_*` 同样不是 Host 业务配置源。
 - 命令行中的 `--Jwt:Issuer=...` 等参数以及 User Secrets 也不会作为业务配置源保留。
 - `ASPNETCORE_ENVIRONMENT` 仍用于选择运行环境；`ASPNETCORE_URLS` 或 `--urls` 指定的监听地址会在清空配置源前保留。
 - 这两个 JSON 文件均按可选文件加载，但业务仍然需要有效配置。不存在的环境文件不会自动创建。
@@ -72,9 +73,9 @@ Host 的业务配置按以下顺序合并，后者覆盖前者的同名键：
 docker compose up -d db
 ```
 
-全新数据卷首次启动时，[`docker/postgres-init.sh`](../../docker/postgres-init.sh) 会创建 `nexusauth` 数据库并执行 [`production-init.sql`](../../production-init.sql)。等待数据库初始化完成后，核对 `appsettings.Development.json` 的连接串；当前默认值与根 Compose 的数据库开发账号一致。
+全新数据卷首次启动时，[`docker/postgres-init.sh`](../../docker/postgres-init.sh) 会创建 `nexusauth` 数据库并执行 [`production-init.sql`](../../production-init.sql)。Development 连接串为空，根 Compose 也不再提供数据库密码默认值；启动数据库前先在私有 `.env` 设置 `POSTGRES_PASSWORD`，再通过 `ConnectionStrings__Default` 或本地 `appsettings.Development.json` 配置源码连接串，并确保其中口令与 `POSTGRES_PASSWORD` 一致。
 
-最小开发覆盖配置示例：将所需字段合并到 `appsettings.Development.json`，并替换实际连接凭证。
+最小开发配置示例：可以将所需字段合并到 `appsettings.Development.json`，并替换实际连接凭证。
 
 ```json
 {
@@ -96,15 +97,18 @@ docker compose up -d db
 dotnet run --project src/NexusAuth.Host/NexusAuth.Host.csproj --launch-profile NexusAuth.Host
 ```
 
-也可以不使用 launch profile，显式指定环境和监听地址：
+也可以不使用 launch profile，并通过三个允许的进程环境变量覆盖数据库连接、签名口令或签名路径：
 
 ```bash
 ASPNETCORE_ENVIRONMENT=Development \
 ASPNETCORE_URLS=http://localhost:5100 \
+ConnectionStrings__Default='Host=127.0.0.1;Port=33210;Database=nexusauth;Username=<database-user>;Password=<database-password>;Search Path=nexusauth' \
+Jwt__SigningPassword='<existing-pfx-password>' \
+Jwt__SigningPath='App_Data/development-signing-certificate.pfx' \
 dotnet run --project src/NexusAuth.Host/NexusAuth.Host.csproj --no-launch-profile
 ```
 
-Development 单密钥模式在文件缺失时会生成 `App_Data/development-signing-certificate.pfx`。已存在的证书不会因为更换配置密码而重新生成，密码必须与文件匹配。
+Development 单密钥模式在文件缺失时会生成 `App_Data/development-signing-certificate.pfx`。已有 PFX/P12 必须使用其原口令；需要更换签名口令时，应按部署流程重新生成或重加密证书并同步更新 `Jwt__SigningPassword` 或 `Jwt__SigningPath`。环境变量不会修改已有证书文件本身的口令。
 
 如需首次登录，可在环境配置中成对设置 `BootstrapAdmin:Username`、`Password` 创建账号，或显式开启 `SelfRegistration:Enabled` 后注册。空数据库、未配置管理员且未开启自注册时，不会自动产生可登录账号。
 
@@ -124,9 +128,34 @@ NEXUSAUTH_HOST_APPSETTINGS_FILE=./docker/my-host.appsettings.json \
 docker compose up -d --build db sso
 ```
 
-`NEXUSAUTH_HOST_APPSETTINGS_FILE` 和 `NEXUSAUTH_SSO_ENVIRONMENT` 由 **Compose** 解析，用来选择挂载文件及环境；它们不会直接给 Host 注入 JWT、数据库或 SMTP 参数。若修改了 `POSTGRES_USER` / `POSTGRES_PASSWORD`，要同步修改 JSON 中的连接串；已有数据库卷中的账号密码不会随 Compose 变量自动改变。
+`NEXUSAUTH_HOST_APPSETTINGS_FILE` 和 `NEXUSAUTH_SSO_ENVIRONMENT` 由 **Compose** 解析，用来选择挂载文件及环境。根 Compose 另外通过 Host 允许的 `ConnectionStrings__Default` 和 `Jwt__SigningPassword` 环境覆盖注入数据库连接与签名口令；Issuer、SMTP 和功能开关等其他业务配置仍来自挂载 JSON。已有数据库卷中的账号密码不会随 Compose 变量自动改变，轮换数据库口令时需要同时更新实际数据库凭据和 `NEXUSAUTH_DATABASE_CONNECTION_STRING`。
 
 仅修改已挂载 JSON 的内容后，可执行 `docker compose restart sso`；修改挂载路径或 Compose 环境变量后，用同一组变量重新执行 `docker compose up -d sso`。
+
+#### WebAuthn 专用 Compose
+
+仓库根目录的 [`docker-compose.webauthn.yml`](../../docker-compose.webauthn.yml) 用于 WebAuthn / Passkey 的独立测试启动。启动前必须显式设置以下三个变量；Compose 没有默认值，缺少任意一项都会拒绝启动：
+
+- `WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD`：`webauthn-nexusauth-db` 的 PostgreSQL 账号口令。
+- `WEBAUTHN_NEXUSAUTH_DATABASE_CONNECTION_STRING`：Host 使用的容器内连接串，数据库主机必须是 Compose 服务名 `webauthn-nexusauth-db`；连接串中的数据库用户口令必须与 `WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD` 一致。
+- `WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD`：映射到测试 Host 的 `Jwt__SigningPassword`，必须与开发签名 PFX/P12 的实际口令一致。
+
+以下命令只包含安全占位符。实际执行时，应由私有环境或受控的密钥注入机制替换这些占位符：
+
+```bash
+WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD='<database-password>' \
+WEBAUTHN_NEXUSAUTH_DATABASE_CONNECTION_STRING='Host=webauthn-nexusauth-db;Port=5432;Database=WebAuthnNexusAuth;Username=<database-user>;Password=<database-password>;Search Path=nexusauth' \
+WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD='<existing-pfx-password>' \
+docker compose -f docker-compose.webauthn.yml up -d --build
+```
+
+查看日志：
+
+```bash
+docker compose -f docker-compose.webauthn.yml logs -f webauthn-nexusauth-sso
+```
+
+测试启动时，`Jwt__SigningPassword` / `WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD` 必须与已有开发签名 PFX/P12 的文件口令匹配。环境变量只提供解密口令，不会修改已有证书文件的口令；如果证书卷中的文件已经存在，修改环境变量不会重新生成或重新加密该文件。
 
 ### 3.3 使用已有或外部数据库
 
@@ -540,7 +569,7 @@ SCIM 和 Open API 的调用凭证通过 Workbench 管理，不是给任意登录
 
 | 现象 | 优先检查 |
 | --- | --- |
-| 环境变量改了，数据库/JWT/SMTP 没变 | Host 只读取 JSON 业务配置；检查当前环境文件和实际挂载文件，修改后重启 |
+| 环境变量改了，数据库/JWT/SMTP 没变 | Host 只允许环境覆盖 `ConnectionStrings__Default`、`Jwt__SigningPassword`、`Jwt__SigningPath`；其他配置需修改 JSON 后重启 |
 | 源码配置改了，容器没变化 | Compose 挂载文件会覆盖对应环境文件；修改 `docker/host.appsettings.json` 或自定义挂载文件 |
 | Production 报签名路径为空或文件不存在 | 配置 `Jwt:SigningPath` 或完整 `SigningKeys`，并挂载预先准备的签名文件 |
 | 证书密码错误，改密码后仍不能启动 | 配置密码必须匹配已有 PFX；修改配置不会重新生成已有文件 |

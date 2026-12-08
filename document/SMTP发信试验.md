@@ -133,7 +133,26 @@ dotnet test tests/NexusAuth.Host.IntegrationTests/NexusAuth.Host.IntegrationTest
 dotnet test tests/NexusAuth.Host.IntegrationTests/NexusAuth.Host.IntegrationTests.csproj --filter 'FullyQualifiedName~SmtpEmailSenderTests&FullyQualifiedName!~Configured_live_qq_smtp_can_send_test_message'
 ```
 
-[`SmtpEmailSenderTests`](../tests/NexusAuth.Host.IntegrationTests/SmtpEmailSenderTests.cs) 另有真实发信测试 `Configured_live_qq_smtp_can_send_test_message`：它读取 `smtp.qq.local.json` 的 `Username`、`AuthorizationCode`，且收件地址硬编码在测试中。需要实际投递时，先核对并改成自己的收件地址，再显式选择该测试。缺少本地配置时它会输出“未发送”并返回，不能把测试通过理解成已投递。
+[`SmtpEmailSenderTests`](../tests/NexusAuth.Host.IntegrationTests/SmtpEmailSenderTests.cs) 另有真实发信测试 `Configured_live_qq_smtp_can_send_test_message`。在测试项目的未提交本地文件 `tests/NexusAuth.Host.IntegrationTests/smtp.qq.local.json` 中提供以下三个字段：
+
+```json
+{
+  "Username": "your-qq-number@qq.com",
+  "AuthorizationCode": "REPLACE_WITH_SMTP_AUTHORIZATION_CODE",
+  "Recipient": "recipient@example.invalid"
+}
+```
+
+`Recipient` 默认保留为占位值 `recipient@example.invalid`。真实测试还要求进程环境显式设置 `NEXUSAUTH_RUN_LIVE_SMTP_TEST=true`，否则会在读取本地配置前输出“未发送”并安全返回。设置该开关后，如果本地文件不存在，或 `Username`、`AuthorizationCode`、`Recipient` 缺失、为空，或 `Recipient` 仍为占位值，测试同样会输出未发送原因并返回。需要实际投递时，只在这个私有本地文件中填写真实收件地址，然后显式启用并选择真实发信测试：
+
+```bash
+NEXUSAUTH_RUN_LIVE_SMTP_TEST=true \
+  dotnet test tests/NexusAuth.Host.IntegrationTests/NexusAuth.Host.IntegrationTests.csproj \
+  --no-restore \
+  --filter 'FullyQualifiedName~Configured_live_qq_smtp_can_send_test_message'
+```
+
+成功日志不会打印收件人邮箱。不要把 `smtp.qq.local.json` 或其中任何凭据、收件地址提交到仓库；测试通过也不等于邮件一定已进入收件箱。
 
 ## 6. 对照代码
 

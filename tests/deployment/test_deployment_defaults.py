@@ -139,7 +139,8 @@ class DeploymentDefaultsTests(unittest.TestCase):
         )
         self.assertIs(settings["Auth"]["RequireHttpsMetadata"], False)
         self.assertEqual(settings["Security"]["CookieSecurePolicy"], "SameAsRequest")
-        self.assertIn("nexusauth_dev_password", settings["ConnectionStrings"]["Default"])
+        self.assertEqual("", settings["ConnectionStrings"]["Default"])
+        self.assertEqual("", settings["Auth"]["ClientSecret"])
 
         admin_api = compose_service(read("docker-compose.local.yml"), "admin-api")
         self.assertIn(
@@ -147,6 +148,31 @@ class DeploymentDefaultsTests(unittest.TestCase):
             ":/app/appsettings.${ASPNETCORE_ENVIRONMENT:-Production}.json:ro",
             admin_api,
         )
+
+    def test_compose_requires_explicit_secrets_and_propagates_them(self) -> None:
+        compose = read("docker-compose.yml")
+        db = compose_service(compose, "db")
+        host = compose_service(compose, "sso")
+        workbench = compose_service(compose, "admin-api")
+        self.assertIn("${POSTGRES_PASSWORD:?", db)
+        self.assertIn("ConnectionStrings__Default: ${NEXUSAUTH_DATABASE_CONNECTION_STRING:?", host)
+        self.assertIn("Jwt__SigningPassword: ${NEXUSAUTH_SIGNING_PASSWORD:?", host)
+        self.assertIn("ConnectionStrings__Default: ${NEXUSAUTH_DATABASE_CONNECTION_STRING:?", workbench)
+        self.assertIn("Auth__ClientSecret: ${NEXUSAUTH_WORKBENCH_CLIENT_SECRET:?", workbench)
+        self.assertEqual("", read_json("src/NexusAuth.Host/appsettings.json")["ConnectionStrings"]["Default"])
+        for settings_file in ("docker/host.appsettings.json", "docker/host.local.appsettings.json"):
+            settings = read_json(settings_file)
+            self.assertEqual("", settings["ConnectionStrings"]["Default"])
+            self.assertEqual("", settings["Jwt"]["SigningPassword"])
+
+    def test_webauthn_compose_requires_explicit_secrets(self) -> None:
+        compose = read("docker-compose.webauthn.yml")
+        self.assertIn("${WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD:?", compose)
+        self.assertIn("ConnectionStrings__Default: ${WEBAUTHN_NEXUSAUTH_DATABASE_CONNECTION_STRING:?", compose)
+        self.assertIn("Jwt__SigningPassword: ${WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD:?", compose)
+        settings = read_json("docker/webauthn-host.appsettings.json")
+        self.assertEqual("", settings["ConnectionStrings"]["Default"])
+        self.assertEqual("", settings["Jwt"]["SigningPassword"])
 
     def test_direct_workbench_uses_single_authority_json_and_callbacks(self) -> None:
         workbench = read_json("deploy/direct/workbench.appsettings.example.json")

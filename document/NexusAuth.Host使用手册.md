@@ -87,6 +87,31 @@ Compose 默认把 SSO 暴露在本机回环地址：
 
 Compose 的 `sso` 默认会启用自注册和 Passkey；生产或共享环境应检查这些值。默认不创建管理员，需要时通过 Host 的 appsettings 配置。数据库、签名材料和 Data Protection key ring 使用命名卷持久化。
 
+#### WebAuthn 专用 Compose
+
+仓库根目录的 [`docker-compose.webauthn.yml`](../docker-compose.webauthn.yml) 用于 WebAuthn / Passkey 的独立测试启动。启动前必须显式设置以下三个变量；Compose 没有默认值，缺少任意一项都会拒绝启动：
+
+- `WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD`：`webauthn-nexusauth-db` 的 PostgreSQL 账号口令。
+- `WEBAUTHN_NEXUSAUTH_DATABASE_CONNECTION_STRING`：Host 使用的容器内连接串，数据库主机必须是 Compose 服务名 `webauthn-nexusauth-db`；连接串中的数据库用户口令必须与 `WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD` 一致。
+- `WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD`：映射到测试 Host 的 `Jwt__SigningPassword`，必须与开发签名 PFX/P12 的实际口令一致。
+
+以下命令只包含安全占位符。实际执行时，应由私有环境或受控的密钥注入机制替换这些占位符：
+
+```bash
+WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD='<database-password>' \
+WEBAUTHN_NEXUSAUTH_DATABASE_CONNECTION_STRING='Host=webauthn-nexusauth-db;Port=5432;Database=WebAuthnNexusAuth;Username=<database-user>;Password=<database-password>;Search Path=nexusauth' \
+WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD='<existing-pfx-password>' \
+docker compose -f docker-compose.webauthn.yml up -d --build
+```
+
+查看日志：
+
+```bash
+docker compose -f docker-compose.webauthn.yml logs -f webauthn-nexusauth-sso
+```
+
+测试启动时，`Jwt__SigningPassword` / `WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD` 必须与已有开发签名 PFX/P12 的文件口令匹配。环境变量只提供解密口令，不会修改已有证书文件的口令；如果证书卷中的文件已经存在，修改环境变量不会重新生成或重新加密该文件。
+
 ### 2.3 数据库初始化和迁移边界
 
 Host 不会自动创建数据库 schema，也不会在启动时执行 EF Core migration。`NexusAuth.Persistence` 只注册并连接 DbContext，见 [`src/NexusAuth.Persistence/EntityFrameworkCoreModule.cs`](../src/NexusAuth.Persistence/EntityFrameworkCoreModule.cs)。
@@ -189,21 +214,32 @@ dotnet run --project src/NexusAuth.Host/NexusAuth.Host.csproj --launch-profile N
 - Swagger UI：`http://localhost:5100/swagger`
 - OpenID Discovery：`http://localhost:5100/.well-known/openid-configuration`
 
-如果不使用 launch profile，可指定运行环境和监听地址；数据库和 JWT 参数在 appsettings 中配置：
+如果不使用 launch profile，可指定运行环境和监听地址。非 Docker 进程启动时，业务配置仍以 appsettings 为准，但允许环境变量覆盖 `ConnectionStrings__Default`、`Jwt__SigningPassword` 和 `Jwt__SigningPath` 三项：
 
 ```bash
 ASPNETCORE_ENVIRONMENT=Development \
 ASPNETCORE_URLS=http://localhost:5100 \
+ConnectionStrings__Default='Host=127.0.0.1;Port=33210;Database=nexusauth;Username=<database-user>;Password=<database-password>;Search Path=nexusauth' \
+Jwt__SigningPassword='<existing-pfx-password>' \
+Jwt__SigningPath='App_Data/development-signing-certificate.pfx' \
 dotnet run --project src/NexusAuth.Host/NexusAuth.Host.csproj --no-launch-profile
 ```
+
+如果指定已有 PFX/P12，`Jwt__SigningPassword` 必须使用该文件的原口令。需要更换口令时，应按部署流程重新生成或重加密证书，并同步更新环境变量；只修改 `Jwt__SigningPassword` 不会修改证书文件本身的口令。
 
 ## 3. 配置
 
 ### 3.1 配置来源与优先级
 
-Host 应用配置只从 [`appsettings.json`](../src/NexusAuth.Host/appsettings.json) 和 `appsettings.{ASPNETCORE_ENVIRONMENT}.json` 读取，后者覆盖前者。Host 不读取 `NEXUSAUTH_*`、标准双下划线环境变量或命令行参数作为应用配置。`ASPNETCORE_ENVIRONMENT` 和 `ASPNETCORE_URLS` 仍用于选择运行环境和监听地址。
+Host 首先从 [`appsettings.json`](../src/NexusAuth.Host/appsettings.json) 和 `appsettings.{ASPNETCORE_ENVIRONMENT}.json` 读取配置，后者覆盖前者。随后只允许以下三个进程环境变量覆盖对应 JSON 值：
 
-根 Compose 默认挂载 [`docker/host.appsettings.json`](../docker/host.appsettings.json)，可通过 `NEXUSAUTH_HOST_APPSETTINGS_FILE` 指定部署配置文件。数据库连接、JWT Issuer、证书和功能开关均在该文件中配置。修改后重启 Host。自定义 PostgreSQL 用户或密码时，还须同步更新 Host 和 Workbench 的连接配置。Host 的 `Jwt:Issuer` 必须与 Workbench 的 Authority 一致。
+- `ConnectionStrings__Default` → `ConnectionStrings:Default`；
+- `Jwt__SigningPassword` → `Jwt:SigningPassword`；
+- `Jwt__SigningPath` → `Jwt:SigningPath`。
+
+其他业务配置，例如 `Jwt__Issuer` 和 `Smtp__Password`，仍只从 JSON 读取；`NEXUSAUTH_*` 不是 Host 的业务配置源，命令行参数和 User Secrets 也不会作为业务配置源保留。`ASPNETCORE_ENVIRONMENT` 用于选择环境文件，`ASPNETCORE_URLS` 或 `--urls` 用于监听地址。
+
+根 Compose 默认挂载 [`docker/host.appsettings.json`](../docker/host.appsettings.json)，可通过 `NEXUSAUTH_HOST_APPSETTINGS_FILE` 指定部署配置文件。Issuer、SMTP 和功能开关等业务配置仍在该文件中；数据库连接和签名口令由 Compose 通过 Host 允许的 `ConnectionStrings__Default`、`Jwt__SigningPassword` 环境覆盖注入。修改后重启 Host。轮换 PostgreSQL 用户或密码时，还须同步更新实际数据库账号和 `NEXUSAUTH_DATABASE_CONNECTION_STRING`，并让 Workbench 的连接串保持一致。Host 的 `Jwt:Issuer` 必须与 Workbench 的 Authority 一致。
 
 ### 3.2 默认配置差异
 

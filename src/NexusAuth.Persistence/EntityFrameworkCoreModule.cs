@@ -10,8 +10,13 @@ public class EntityFrameworkCoreModule : EntityFrameworkCoreBaseModule
     protected override void AddDbContextWithUnitOfWork(IServiceCollection services)
     {
         var configuration = services.GetConfiguration();
-        var connectionString = configuration["ConnectionStrings:Default"]
-            ?? "User ID=postgres;Password=wzw0126..;Host=localhost;Port=5432;Database=nexusauth;Search Path=nexusauth";
+        var connectionString = configuration["ConnectionStrings:Default"];
+
+        if (string.IsNullOrWhiteSpace(connectionString))
+        {
+            throw new InvalidOperationException(
+                "Connection string configuration 'ConnectionStrings:Default' is required and cannot be empty or whitespace.");
+        }
 
         services.AddLuckDbContext<DbContext>(x =>
         {

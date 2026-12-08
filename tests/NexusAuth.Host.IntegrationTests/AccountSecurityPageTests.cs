@@ -415,10 +415,12 @@ public sealed class AccountSecurityPageTests
         public const string ServerProtectedSecret = "server-protected-secret";
         public const string ServerManualKey = "JBSWY3DPEHPK3PXP";
         public const string ServerOtpauthUri = "otpauth://totp/NexusAuth%3Aalice?secret=JBSWY3DPEHPK3PXP";
+        private readonly SyntheticHostWebApplicationFactory baseFactory;
 
         public Harness(bool authenticated = true, string? cookieSecurePolicy = null, string? swaggerEnabled = null)
         {
-            Factory = new WebApplicationFactory<AppWebModule>().WithWebHostBuilder(builder =>
+            baseFactory = new SyntheticHostWebApplicationFactory();
+            Factory = baseFactory.WithWebHostBuilder(builder =>
             {
                 builder.UseEnvironment("Development")
                     .UseTestSetting("BootstrapAdmin:Username", string.Empty)
@@ -555,7 +557,11 @@ public sealed class AccountSecurityPageTests
             HandleCookies = true,
         });
 
-        public void Dispose() => Factory.Dispose();
+        public void Dispose()
+        {
+            Factory.Dispose();
+            baseFactory.Dispose();
+        }
     }
 
     private sealed class TestAuthenticationHandler(

@@ -125,10 +125,11 @@ public sealed class SwaggerDocumentTests : IClassFixture<SwaggerDocumentFactory>
     }
 }
 
-public sealed class SwaggerDocumentFactory : WebApplicationFactory<AppWebModule>
+public sealed class SwaggerDocumentFactory : SyntheticHostWebApplicationFactory
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        base.ConfigureWebHost(builder);
         builder.UseEnvironment("Development")
             .UseTestSetting("BootstrapAdmin:Username", string.Empty)
             .UseTestSetting("BootstrapAdmin:Password", string.Empty)

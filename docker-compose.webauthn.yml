@@ -6,7 +6,7 @@ services:
     environment:
       TZ: Asia/Shanghai
       POSTGRES_USER: ${WEBAUTHN_NEXUSAUTH_POSTGRES_USER:-webauthnnexusauth}
-      POSTGRES_PASSWORD: ${WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD:-webauthnnexusauth_dev_password}
+      POSTGRES_PASSWORD: ${WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD:?Set WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD}
       POSTGRES_DB: postgres
       WEBAUTHN_NEXUSAUTH_DATABASE: WebAuthnNexusAuth
     volumes:
@@ -31,6 +31,8 @@ services:
     environment:
       TZ: Asia/Shanghai
       ASPNETCORE_ENVIRONMENT: ${WEBAUTHN_NEXUSAUTH_ENVIRONMENT:-Development}
+      ConnectionStrings__Default: ${WEBAUTHN_NEXUSAUTH_DATABASE_CONNECTION_STRING:?Set WEBAUTHN_NEXUSAUTH_DATABASE_CONNECTION_STRING}
+      Jwt__SigningPassword: ${WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD:?Set WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD}
     volumes:
       - ${WEBAUTHN_NEXUSAUTH_APPSETTINGS_FILE:-./docker/webauthn-host.appsettings.json}:/app/appsettings.${WEBAUTHN_NEXUSAUTH_ENVIRONMENT:-Development}.json:ro
       - webauthnnexusauth-signing-key:/app/App_Data

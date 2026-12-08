@@ -48,9 +48,12 @@ public sealed class LoginAuditFailureTests
 
     private sealed class Harness : IDisposable
     {
+        private readonly SyntheticHostWebApplicationFactory baseFactory;
+
         public Harness()
         {
-            Factory = new WebApplicationFactory<AppWebModule>().WithWebHostBuilder(builder => builder
+            baseFactory = new SyntheticHostWebApplicationFactory();
+            Factory = baseFactory.WithWebHostBuilder(builder => builder
                 .UseEnvironment("Development")
                 .UseTestSetting("BootstrapAdmin:Username", string.Empty)
                 .UseTestSetting("BootstrapAdmin:Password", string.Empty)
@@ -101,6 +104,10 @@ public sealed class LoginAuditFailureTests
         public int SignIns { get; private set; }
         public bool SuccessAuditAttempted { get; private set; }
 
-        public void Dispose() => Factory.Dispose();
+        public void Dispose()
+        {
+            Factory.Dispose();
+            baseFactory.Dispose();
+        }
     }
 }

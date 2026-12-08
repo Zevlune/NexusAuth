@@ -1,11 +1,11 @@
 {
   "ConnectionStrings": {
-    "Default": "Host=db;Port=5432;Database=nexusauth;Username=nexusauth;Password=nexusauth_dev_password;Search Path=nexusauth"
+    "Default": ""
   },
   "Jwt": {
     "Issuer": "http://localhost:5100",
     "SigningMode": "Certificate",
-    "SigningPassword": "nexusauth-compose-dev"
+    "SigningPassword": ""
   },
   "SelfRegistration": { "Enabled": true },
   "WebAuthn": {
