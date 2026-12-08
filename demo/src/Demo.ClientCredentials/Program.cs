@@ -1,6 +1,10 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 using NexusAuth.Shared.OAuth;
+using NexusAuth.Demo;
+
+var showSensitive = ConsoleResponseOutput.ShowSensitive;
+ConsoleResponseOutput.WriteWarning(Console.Error, showSensitive);
 
 var authority = Environment.GetEnvironmentVariable("NEXUSAUTH_AUTHORITY") ?? "http://localhost:5100";
 var clientId = Environment.GetEnvironmentVariable("NEXUSAUTH_CLIENT_ID") ?? "demo-cc";
@@ -77,16 +81,4 @@ static string GetStringProperty(JsonElement element, string name)
     return value.GetString()!;
 }
 
-static void PrintJson(string json)
-{
-    try
-    {
-        using var doc = JsonDocument.Parse(json);
-        var pretty = JsonSerializer.Serialize(doc.RootElement, new JsonSerializerOptions { WriteIndented = true });
-        Console.WriteLine(pretty);
-    }
-    catch
-    {
-        Console.WriteLine(json);
-    }
-}
+void PrintJson(string json) => ConsoleResponseOutput.WriteResponse(Console.Out, json, showSensitive);

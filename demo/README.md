@@ -1,5 +1,11 @@
 # NexusAuth Demo
 
+The console client-credentials, device-code, and refresh-token examples hide
+response bodies and tokens by default; internal token use and rotation continue
+normally. For local debugging only, set `NEXUSAUTH_DEMO_SHOW_SENSITIVE=1` to
+display complete responses and tokens. Never enable this in shared logs,
+recordings, or any environment containing real credentials.
+
 The files under `demo/` are for an isolated, disposable demonstration database. Do not import them into production, staging, a shared development database, or a database containing personal accounts.
 
 `seed.sql` registers demo clients whose JWKS values match private keys committed in this repository. It also registers a public shared development secret. Anyone with repository access can impersonate these clients, so the material is safe only in a demo database.

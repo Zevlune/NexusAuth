@@ -1,4 +1,5 @@
 import { checkAuth } from '../api/login';
+export { getSafeRedirectPath } from './redirect';
 
 let cachedAuthStatus: boolean | null = null;
 let cachedAdministratorStatus: boolean | null = null;
@@ -23,14 +24,6 @@ export const checkAuthenticated = async () => {
     setCachedAuthStatus(false);
     return false;
   }
-};
-
-export const getSafeRedirectPath = (redirect: string | null | undefined) => {
-  if (!redirect || !redirect.startsWith('/') || redirect.startsWith('//')) {
-    return null;
-  }
-
-  return redirect;
 };
 
 const getRedirectPath = (location: { pathname: string; search?: string; hash?: string }) => {
