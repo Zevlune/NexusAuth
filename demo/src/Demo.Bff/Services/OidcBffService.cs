@@ -20,17 +20,20 @@ public class OidcBffService
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly FrontendOptions _frontendOptions;
     private readonly NexusAuthBffOptions _authOptions;
+    private readonly BffJwtOptions _jwtOptions;
     private readonly IWebHostEnvironment _environment;
 
     public OidcBffService(
         IHttpClientFactory httpClientFactory,
         IOptions<FrontendOptions> frontendOptions,
         IOptions<NexusAuthBffOptions> authOptions,
+        IOptions<BffJwtOptions> jwtOptions,
         IWebHostEnvironment environment)
     {
         _httpClientFactory = httpClientFactory;
         _frontendOptions = frontendOptions.Value;
         _authOptions = authOptions.Value;
+        _jwtOptions = jwtOptions.Value;
         _environment = environment;
     }
 
@@ -100,6 +103,10 @@ public class OidcBffService
         if (session is null)
             return null;
 
+        var sessionSubject = session.User.Sub;
+        if (string.IsNullOrWhiteSpace(sessionSubject))
+            return null;
+
         if (!IsExpired(session))
             return SessionRenewalResult.NotRefreshed(session, principal);
 
@@ -123,18 +130,81 @@ public class OidcBffService
 
         using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
         var root = document.RootElement;
-        var accessToken = root.GetProperty("access_token").GetString();
-        if (string.IsNullOrWhiteSpace(accessToken))
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("access_token", out var accessTokenElement)
+            || accessTokenElement.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(accessTokenElement.GetString()))
+        {
             return null;
+        }
+
+        var accessToken = accessTokenElement.GetString()!;
+
+        var refreshedIdToken = session.IdToken;
+        var hasRefreshedIdToken = root.TryGetProperty("id_token", out var refreshedIdTokenElement);
+
+        if (hasRefreshedIdToken)
+        {
+            if (refreshedIdTokenElement.ValueKind != JsonValueKind.String
+                || string.IsNullOrWhiteSpace(refreshedIdTokenElement.GetString()))
+            {
+                return null;
+            }
+
+            refreshedIdToken = refreshedIdTokenElement.GetString()!;
+            ValidatedIdToken validatedRefreshToken;
+            try
+            {
+                validatedRefreshToken = await ValidateIdTokenAsync(
+                    discovery,
+                    refreshedIdToken,
+                    expectedNonce: null,
+                    ct);
+            }
+            catch (Exception ex) when (ex is SecurityTokenException or ArgumentException)
+            {
+                return null;
+            }
+
+            if (!SubjectsMatch(sessionSubject, validatedRefreshToken.Subject))
+                return null;
+        }
+
+        var refreshedUser = await FetchUserInfoAsync(discovery.UserInfoEndpoint, accessToken, ct);
+        if (!SubjectsMatch(sessionSubject, refreshedUser.Sub))
+            return null;
+
+        var refreshedRefreshToken = session.RefreshToken;
+        if (root.TryGetProperty("refresh_token", out var refreshedRt))
+        {
+            if (refreshedRt.ValueKind != JsonValueKind.String
+                || string.IsNullOrWhiteSpace(refreshedRt.GetString()))
+            {
+                return null;
+            }
+
+            refreshedRefreshToken = refreshedRt.GetString();
+        }
+
+        var refreshedExpiresIn = session.ExpiresIn;
+        if (root.TryGetProperty("expires_in", out var refreshedExpiresInElement))
+        {
+            if (refreshedExpiresInElement.ValueKind != JsonValueKind.Number
+                || !refreshedExpiresInElement.TryGetInt32(out refreshedExpiresIn)
+                || refreshedExpiresIn < 0)
+            {
+                return null;
+            }
+        }
 
         var refreshed = session with
         {
             AccessToken = accessToken,
-            RefreshToken = root.TryGetProperty("refresh_token", out var refreshedRt) ? refreshedRt.GetString() : session.RefreshToken,
-            IdToken = root.TryGetProperty("id_token", out var refreshedIdToken) ? refreshedIdToken.GetString() : session.IdToken,
-            ExpiresIn = root.TryGetProperty("expires_in", out var expiresIn) ? expiresIn.GetInt32() : session.ExpiresIn,
+            RefreshToken = refreshedRefreshToken,
+            IdToken = refreshedIdToken,
+            ExpiresIn = refreshedExpiresIn,
             IssuedAtUtc = DateTimeOffset.UtcNow,
-            User = await FetchUserInfoAsync(discovery.UserInfoEndpoint, accessToken, ct),
+            User = refreshedUser,
         };
 
         var claims = new List<Claim>
@@ -153,32 +223,47 @@ public class OidcBffService
         return SessionRenewalResult.Refreshed(refreshed, refreshedPrincipal);
     }
 
-    public async Task<ValidatedIdToken> ValidateIdTokenAsync(DiscoveryDocument discovery, string idToken, string expectedNonce, CancellationToken ct)
+    public async Task<ValidatedIdToken> ValidateIdTokenAsync(
+        DiscoveryDocument discovery,
+        string idToken,
+        string? expectedNonce,
+        CancellationToken ct)
     {
         var client = _httpClientFactory.CreateClient();
         var jwksResponse = await client.GetAsync(discovery.JwksUri, ct);
         jwksResponse.EnsureSuccessStatusCode();
 
         var jwks = new JsonWebKeySet(await jwksResponse.Content.ReadAsStringAsync(ct));
-        var handler = new JwtSecurityTokenHandler();
+        var handler = new JwtSecurityTokenHandler
+        {
+            MapInboundClaims = false,
+        };
         var principal = handler.ValidateToken(idToken, new TokenValidationParameters
         {
             ValidateIssuer = true,
-            ValidIssuer = discovery.Issuer,
+            ValidIssuer = _jwtOptions.Issuer,
             ValidateAudience = true,
             ValidAudience = ClientId,
             ValidateIssuerSigningKey = true,
             IssuerSigningKeys = jwks.GetSigningKeys(),
             ValidateLifetime = true,
+            ValidAlgorithms = _jwtOptions.ValidAlgorithms,
             ClockSkew = TimeSpan.FromSeconds(30),
         }, out _);
 
-        var nonce = principal.FindFirst("nonce")?.Value;
-        if (!string.Equals(nonce, expectedNonce, StringComparison.Ordinal))
-            throw new SecurityTokenValidationException("OIDC nonce validation failed.");
+        if (expectedNonce is not null)
+        {
+            var nonce = principal.FindFirst("nonce")?.Value;
+            if (!string.Equals(nonce, expectedNonce, StringComparison.Ordinal))
+                throw new SecurityTokenValidationException("OIDC nonce validation failed.");
+        }
+
+        var subject = principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+        if (string.IsNullOrWhiteSpace(subject))
+            throw new SecurityTokenValidationException("OIDC subject claim is missing.");
 
         return new ValidatedIdToken(
-            principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value,
+            subject,
             principal.FindFirst("name")?.Value,
             principal.FindFirst("preferred_username")?.Value);
     }
@@ -328,6 +413,11 @@ public class OidcBffService
 
         throw new FileNotFoundException($"Private key file was not found: {configuredPath}");
     }
+
+    private static bool SubjectsMatch(string? expected, string? actual)
+        => !string.IsNullOrWhiteSpace(expected)
+           && !string.IsNullOrWhiteSpace(actual)
+           && string.Equals(expected, actual, StringComparison.Ordinal);
 }
 
 public record PkcePair(string CodeVerifier, string CodeChallenge);

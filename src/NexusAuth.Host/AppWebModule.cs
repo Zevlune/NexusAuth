@@ -258,10 +258,7 @@ public class AppWebModule : LuckAppModule
         if (family is null)
             return RateLimitPartition.GetNoLimiter("unlimited");
 
-        var address = ClientIpConfiguration.GetAddress(context);
-        if (string.IsNullOrWhiteSpace(address))
-            address = "unknown";
-
+        var address = HostRateLimitAddress.Normalize(ClientIpConfiguration.GetAddress(context));
         var partitionKey = $"{family}:{address}";
         return RateLimitPartition.GetTokenBucketLimiter(
             partitionKey,

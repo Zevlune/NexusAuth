@@ -149,10 +149,18 @@ public class AuthController : ControllerBase
         }
 
         var userInfo = await _oidcBffService.FetchUserInfoAsync(discovery.UserInfoEndpoint, accessToken, ct);
+        var idTokenSubject = validatedIdToken.Subject;
+        if (string.IsNullOrWhiteSpace(idTokenSubject)
+            || string.IsNullOrWhiteSpace(userInfo.Sub)
+            || !string.Equals(idTokenSubject, userInfo.Sub, StringComparison.Ordinal))
+        {
+            _logger.LogWarning("OIDC subject mismatch between id_token and userinfo.");
+            return Redirect($"{_oidcBffService.FrontendBaseUrl}/login?error=userinfo_subject_mismatch");
+        }
 
         var claims = new List<Claim>
         {
-            new("sub", validatedIdToken.Subject ?? string.Empty),
+            new("sub", idTokenSubject),
             new("name", userInfo.Name ?? validatedIdToken.Name ?? validatedIdToken.PreferredUsername ?? validatedIdToken.Subject ?? "Unknown"),
             new("preferred_username", userInfo.PreferredUsername ?? validatedIdToken.PreferredUsername ?? string.Empty),
             new("session_payload", JsonSerializer.Serialize(new SessionPayload(accessToken, refreshToken, idToken, expiresIn, userInfo))),

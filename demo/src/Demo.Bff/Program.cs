@@ -12,10 +12,7 @@ var nexusAuthSection = builder.Configuration.GetSection("NexusAuth");
 var authority = nexusAuthSection["Authority"]!;
 
 var jwtSection = builder.Configuration.GetSection("Jwt");
-var issuer = jwtSection["Issuer"]!;
-// 只接受签发给本 API 资源的令牌。不要加入 Host 的 DefaultAudience（"NexusAuth"）：
-// 任何未请求资源 scope 的令牌都会使用该 aud，接受它会让发给其他客户端的令牌也能调用本 API。
-var audience = jwtSection["Audience"] ?? "demo-bff-api";
+
 var sessionSection = builder.Configuration.GetSection("Session");
 var sessionOptions = sessionSection.Get<BffSessionOptions>() ?? new BffSessionOptions();
 var machineApiSection = builder.Configuration.GetSection("MachineApi");
@@ -23,6 +20,12 @@ var machineApiOptions = machineApiSection.Get<MachineApiOptions>() ?? new Machin
 
 builder.Services.Configure<FrontendOptions>(builder.Configuration.GetSection("Frontend"));
 builder.Services.Configure<NexusAuthBffOptions>(builder.Configuration.GetSection("NexusAuth"));
+builder.Services
+    .AddOptions<BffJwtOptions>()
+    .Bind(jwtSection)
+    .Validate(options => !string.IsNullOrWhiteSpace(options.Issuer), "Jwt:Issuer must be configured.")
+    .Validate(options => options.ValidAlgorithms.Length > 0, "Jwt:ValidAlgorithms must contain at least one algorithm.")
+    .ValidateOnStart();
 builder.Services.Configure<BffSessionOptions>(sessionSection);
 
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
@@ -38,15 +41,18 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
     })
     .AddJwtBearer(JwtBearerDefaults.AuthenticationScheme, options =>
     {
+        var jwtOptions = builder.Configuration.GetSection("Jwt").Get<BffJwtOptions>()
+                         ?? throw new InvalidOperationException("Jwt configuration is missing.");
         options.Authority = authority;
         options.RequireHttpsMetadata = false;
         // 保留 sub / scope / client_id 等原始 claim 名称，便于下方授权策略按 OAuth 语义校验。
         options.MapInboundClaims = false;
         options.TokenValidationParameters.ValidateIssuer = true;
-        options.TokenValidationParameters.ValidIssuer = issuer;
+        options.TokenValidationParameters.ValidIssuer = jwtOptions.Issuer;
         options.TokenValidationParameters.ValidateAudience = true;
-        options.TokenValidationParameters.ValidAudience = audience;
+        options.TokenValidationParameters.ValidAudience = jwtOptions.Audience;
         options.TokenValidationParameters.ValidateLifetime = true;
+        options.TokenValidationParameters.ValidAlgorithms = jwtOptions.ValidAlgorithms;
         options.TokenValidationParameters.ClockSkew = TimeSpan.FromSeconds(30);
     });
 
@@ -90,3 +96,5 @@ app.UseAuthorization();
 app.MapControllers();
 
 app.Run();
+
+public partial class Program;

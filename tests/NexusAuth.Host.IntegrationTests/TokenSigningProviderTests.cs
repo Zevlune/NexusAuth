@@ -183,6 +183,20 @@ public sealed class TokenSigningProviderTests
     }
 
     [Fact]
+    public void Token_validation_rejects_unconfigured_algorithm_with_a_trusted_key()
+    {
+        using var source = new TestTokenSigningKeySource();
+        using var provider = CreateProvider(source, includePreviousKey: true);
+        var activeKey = source.GetSigningCredentials("current").Key;
+        var token = CreateToken(new SigningCredentials(activeKey, SecurityAlgorithms.RsaSsaPssSha256));
+        var parameters = provider.CreateTokenValidationParameters("https://issuer.example", validateLifetime: false);
+
+        Assert.Contains(SecurityAlgorithms.RsaSha256, parameters.ValidAlgorithms);
+        Assert.ThrowsAny<SecurityTokenException>(() =>
+            new JwtSecurityTokenHandler().ValidateToken(token, parameters, out _));
+    }
+
+    [Fact]
     public void Configuration_requires_exactly_one_active_key()
     {
         using var source = new TestTokenSigningKeySource();

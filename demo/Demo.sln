@@ -18,6 +18,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "0.Solution Items", "0.Solut
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Demo.Mobile.Backend", "src\Demo.Mobile.Backend\Demo.Mobile.Backend.csproj", "{2D22F68A-B441-4349-87C5-EBC1EA0FC8CA}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Demo.Bff.Tests", "tests\Demo.Bff.Tests\Demo.Bff.Tests.csproj", "{D4D1C247-DC31-4EAE-A565-BFF440E1185C}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -48,5 +50,9 @@ Global
 		{2D22F68A-B441-4349-87C5-EBC1EA0FC8CA}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{2D22F68A-B441-4349-87C5-EBC1EA0FC8CA}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{2D22F68A-B441-4349-87C5-EBC1EA0FC8CA}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D4D1C247-DC31-4EAE-A565-BFF440E1185C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D4D1C247-DC31-4EAE-A565-BFF440E1185C}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D4D1C247-DC31-4EAE-A565-BFF440E1185C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D4D1C247-DC31-4EAE-A565-BFF440E1185C}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal
