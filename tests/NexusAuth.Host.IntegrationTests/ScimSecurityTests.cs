@@ -293,7 +293,7 @@ public sealed class ScimSecurityTests : IClassFixture<ScimSecurityFactory>
     }
 }
 
-public sealed class ScimSecurityFactory : WebApplicationFactory<AppWebModule>
+public sealed class ScimSecurityFactory : SyntheticHostWebApplicationFactory
 {
     public InMemoryScimUserRepository Users { get; } = new();
 
@@ -302,6 +302,7 @@ public sealed class ScimSecurityFactory : WebApplicationFactory<AppWebModule>
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        base.ConfigureWebHost(builder);
         builder.UseEnvironment("Development")
             .UseTestSetting("BootstrapAdmin:Username", string.Empty)
             .UseTestSetting("BootstrapAdmin:Password", string.Empty)

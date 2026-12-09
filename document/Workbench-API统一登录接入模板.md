@@ -47,7 +47,7 @@
 | 回调 | `/signin-oidc` | 服务端实际处理回调的公开 URL |
 | 登出回调 | Dashboard 根地址 | 已登记且逐字符匹配的 URL |
 
-Workbench API 从 `Auth:Authority` 读取 Provider 公开 Issuer，必须与 Discovery 和 ID Token 的 `iss` 一致。`Auth:ClientSecret` 只放在服务端的私有 `appsettings.{Environment}.json` 中。`Auth:Audience` 同时用于请求 API resource scope 和 Bootstrap resource audience。Compose 和独立部署都通过挂载 JSON 提供业务配置，`NEXUSAUTH_WORKBENCH_APPSETTINGS_FILE` 仅选择 Compose 使用的文件路径；完整配置见 [Workbench 使用手册](Workbench使用手册.md#5-workbench-api-配置)。
+Workbench API 从 `Auth:Authority` 读取 Provider 公开 Issuer，必须与 Discovery 和 ID Token 的 `iss` 一致。`Auth:ClientSecret` 通过私有配置提供：源码和独立部署可使用服务端私有 `appsettings.{Environment}.json`，Compose 使用 `NEXUSAUTH_WORKBENCH_CLIENT_SECRET` 注入。`Auth:Audience` 同时用于请求 API resource scope 和 Bootstrap resource audience。Compose 和独立部署通过 JSON 提供其他业务配置；Compose 的 `NEXUSAUTH_WORKBENCH_APPSETTINGS_FILE` 选择挂载文件，密钥由环境变量覆盖；完整配置见 [Workbench 使用手册](Workbench使用手册.md#5-workbench-api-配置)。
 
 Bearer access token 的 audience 必须是 `Auth:Audience`，OIDC ID token 的 audience 必须是 `Auth:ClientId`。调用方的 `client_id` 默认只允许 `Auth:ClientId`；其他已登记客户端要显式加入 `Auth:AllowedBearerClientIds`。Dashboard 不获取或转发 access token，仍使用 Cookie。
 

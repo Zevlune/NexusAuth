@@ -134,6 +134,7 @@ public sealed class PasskeyAccountTests
 
     private sealed class Harness : IDisposable
     {
+        private readonly SyntheticHostWebApplicationFactory baseFactory;
         public User User { get; } = User.Create("alice", "test-password", "Alice");
         public Guid CredentialId { get; } = Guid.NewGuid();
         public bool TotpEnabled { get; set; }
@@ -146,7 +147,8 @@ public sealed class PasskeyAccountTests
 
         public Harness(bool requireTotp = false)
         {
-            Factory = new WebApplicationFactory<AppWebModule>().WithWebHostBuilder(builder => builder.UseEnvironment("Development")
+            baseFactory = new SyntheticHostWebApplicationFactory();
+            Factory = baseFactory.WithWebHostBuilder(builder => builder.UseEnvironment("Development")
                 .UseTestSetting("WebAuthn:Enabled", "true")
                 .UseTestSetting("LoginFlow:Steps:1:Requirement", requireTotp ? "required" : "conditional")
                 .ConfigureTestServices(services =>
@@ -180,7 +182,11 @@ public sealed class PasskeyAccountTests
                 }));
         }
 
-        public void Dispose() => Factory.Dispose();
+        public void Dispose()
+        {
+            Factory.Dispose();
+            baseFactory.Dispose();
+        }
     }
 
     private sealed class TestAuthenticationHandler(IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger,

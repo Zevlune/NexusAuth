@@ -4,7 +4,7 @@
 
 当前本地已有的网关 OIDC 路由为 `http://localhost:9180/auth/me`，回调为 `http://localhost:9180/auth/callback`，进入时会跳转到 `http://localhost:5100` 登录。下文 `/api/*` 是另建路由的手工示例，并非当前已部署路由。根 Compose 必须先运行；本地启动使用 `./docker/apisix/start-local.sh`。APISIX 的数据面只绑定宿主机回环地址，Admin API 不映射到宿主机。
 
-本文只通过 APISIX Admin API 配置网关，不使用 NexusAuth 启动初始化自动创建网关应用或路由。`docker-compose.apisix.yml` 只负责启动 APISIX 和 etcd。旧版 APISIX Dashboard 3.0 会直接把 JSON 写入 etcd，无法参与 APISIX 的字段加密流程，因此不再随 Compose 部署。请先在 Workbench Dashboard 创建网关 OAuth 应用并生成密钥；Workbench API 重启不会修改已有网关应用。
+本文只通过 APISIX Admin API 配置网关，不使用 NexusAuth 启动初始化自动创建网关应用或路由。`docker-compose.apisix.yml` 只负责启动 APISIX 和 etcd，并要求调用环境显式提供 `APISIX_ADMIN_KEY` 与 16 位十六进制 `APISIX_DATA_ENCRYPTION_KEY`；任一变量缺失时 Compose 插值会直接失败，没有默认凭据或回退值。旧版 APISIX Dashboard 3.0 会直接把 JSON 写入 etcd，无法参与 APISIX 的字段加密流程，因此不再随 Compose 部署；仓库中的 APISIX 配置也不包含 Dashboard 默认账号、固定 JWT 或会话密钥。请先在 Workbench Dashboard 创建网关 OAuth 应用并生成密钥；Workbench API 重启不会修改已有网关应用。
 
 ## 1. 最终访问关系
 
@@ -28,7 +28,7 @@
 
 ## 2. 启动基础容器
 
-本地环境先启动根目录的 NexusAuth Compose，再启动 APISIX。启动脚本会生成并复用忽略提交的 `.env.apisix.local` 管理密钥，并要求通过外部环境变量提供稳定的 16 位十六进制 `APISIX_DATA_ENCRYPTION_KEY`；它还会自动创建 `localhost:5100` 的内部回源路由：
+本地环境先启动根目录的 NexusAuth Compose，再启动 APISIX。启动脚本会生成并复用忽略提交的 `.env.apisix.local` 管理密钥，并要求通过外部环境变量提供稳定的 16 位十六进制 `APISIX_DATA_ENCRYPTION_KEY`；它还会自动创建 `localhost:5100` 的内部回源路由。该脚本只是 Compose 封装，不会为字段加密 key 生成默认值：
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
@@ -39,18 +39,17 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
 
 仅首次部署时可用 `openssl rand -hex 8` 生成字段加密 key，并立即保存到密钥管理系统。不要在每次启动命令中重新生成它；已有 etcd 数据必须使用原 key 解密。
 
-APISIX 同时加入根 Compose 的 `nexusauth_default` 网络和独立的内部 etcd 网络：前者只用于访问 `sso:8080` 与 `admin-api:8080`，后者只用于访问 etcd。etcd 不映射宿主机端口。执行脚本前可自行设置至少 32 字符的 `APISIX_ADMIN_KEY` 环境变量；不要把管理密钥或字段加密 key 提交到仓库。字段加密 key 必须在重启和迁移时保持不变。新写入的 `/auth/*` OIDC 路由敏感字段会由 APISIX 加密后保存；旧卷中由 Dashboard 或直接 etcd 写入的历史明文不会自动迁移，必须备份后通过 Admin API 重写敏感字段。启动脚本不会创建或重置已有路由；全新部署需先在 Workbench 创建 Client、密钥与路由。
+APISIX 同时加入根 Compose 的 `nexusauth_default` 网络和独立的内部 etcd 网络：前者只用于访问 `sso:8080` 与 `admin-api:8080`，后者只用于访问 etcd。etcd 不映射宿主机端口。执行脚本前可自行设置至少 32 字符的 `APISIX_ADMIN_KEY` 环境变量；若不设置，脚本只在本地生成随机值并写入权限受限、忽略提交的 `.env.apisix.local`。不要把管理密钥或字段加密 key 提交到仓库。字段加密 key 必须在重启和迁移时保持不变。新写入的 `/auth/*` OIDC 路由敏感字段会由 APISIX 加密后保存；旧卷中由 Dashboard 或直接 etcd 写入的历史明文不会自动迁移，必须备份后通过 Admin API 重写敏感字段。启动脚本不会创建或重置已有路由；全新部署需先在 Workbench 创建 Client、密钥与路由。OIDC `session.secret` 也必须按部署独立生成，不能使用固定值。
 
 检查状态：
 
 ```bash
-docker compose ps
 docker ps --filter name=nexusauth-apisix
 ```
 
-如果自行设置了环境变量而未生成 `.env.apisix.local`，检查状态时继续使用同一个变量。
+`start-local.sh` 在子进程中导出密钥，执行结束后不会把变量保留在当前 shell；后续直接执行 `docker compose -f docker-compose.apisix.yml ...` 时，需要重新从密钥管理系统导出 `APISIX_ADMIN_KEY` 和 `APISIX_DATA_ENCRYPTION_KEY`。`.env.apisix.local` 只供启动脚本复用本地管理密钥，Compose 不会自动加载该文件。
 
-APISIX Admin API 只在容器内部监听。需要读取或修改路由、Plugin Config 时，在受信任的管理网络中调用 Admin API，并通过 `X-API-KEY: $APISIX_ADMIN_KEY` 认证；不要直接读写 etcd。`start-local.sh` 已用同一 API 写入回源路由。
+APISIX Admin API 只在 APISIX 容器内的回环地址 `127.0.0.1:9181` 监听，Compose 不映射该端口，其他容器和宿主机均不能直接访问。需要读取或修改路由、Plugin Config 时，从宿主机通过 `docker compose -f docker-compose.apisix.yml exec -T apisix ...` 在容器内调用 Admin API，并通过 `X-API-KEY: $APISIX_ADMIN_KEY` 认证；不要直接读写 etcd。`start-local.sh` 已用同一 API 写入回源路由。
 
 ## 3. NexusAuth Client 前置检查
 

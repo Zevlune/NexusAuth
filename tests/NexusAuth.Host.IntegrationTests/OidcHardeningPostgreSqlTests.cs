@@ -169,10 +169,10 @@ public sealed class OidcHardeningPostgreSqlTests
     {
         var clientId = $"miniapp-{Guid.NewGuid():N}";
         var appId = $"wx-{Guid.NewGuid():N}";
-        using var factory = new WebApplicationFactory<AppWebModule>().WithWebHostBuilder(builder => builder
+        using var baseFactory = new SyntheticHostWebApplicationFactory(Connection());
+        using var factory = baseFactory.WithWebHostBuilder(builder => builder
             .UseEnvironment("Development")
             .UseTestSetting("Smtp:Enabled", "false")
-            .UseTestSetting("ConnectionStrings:Default", Connection())
             .UseTestSetting("WeChat:MiniProgram:Enabled", "true")
             .UseTestSetting("WeChat:MiniProgram:ClientId", clientId)
             .UseTestSetting("WeChat:MiniProgram:AppId", appId)

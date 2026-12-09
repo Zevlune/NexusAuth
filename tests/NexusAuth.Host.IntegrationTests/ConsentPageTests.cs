@@ -13,7 +13,7 @@ namespace NexusAuth.Host.IntegrationTests;
 /// store. The server-side id is the security boundary; the browser never receives the stored
 /// authorization query as writable form state.
 /// </summary>
-public sealed class ConsentPageTests : IClassFixture<WebApplicationFactory<AppWebModule>>, IDisposable
+public sealed class ConsentPageTests : IClassFixture<SyntheticHostWebApplicationFactory>, IDisposable
 {
     private const string ClientId = ConsentPageTestHarness.ClientId;
     private const string RedirectUri = ConsentPageTestHarness.RedirectUri;
@@ -21,10 +21,10 @@ public sealed class ConsentPageTests : IClassFixture<WebApplicationFactory<AppWe
     private const string DefaultScope = OidcScopes.OpenId + " " + OidcScopes.Profile;
     private const string OfflineScope = OidcScopes.OpenId + " " + OidcScopes.OfflineAccess;
     private const string ExpandedScope = DefaultScope + " " + OidcScopes.Email;
-    private readonly WebApplicationFactory<AppWebModule> baseFactory;
+    private readonly SyntheticHostWebApplicationFactory baseFactory;
     private readonly ConsentPageTestHarness harness;
 
-    public ConsentPageTests(WebApplicationFactory<AppWebModule> factory)
+    public ConsentPageTests(SyntheticHostWebApplicationFactory factory)
     {
         baseFactory = factory;
         harness = new ConsentPageTestHarness(factory);

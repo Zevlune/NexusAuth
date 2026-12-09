@@ -108,7 +108,7 @@ public sealed class OpenApiEndpointTests : IClassFixture<OpenApiFactory>
     }
 }
 
-public sealed class OpenApiFactory : WebApplicationFactory<AppWebModule>
+public sealed class OpenApiFactory : SyntheticHostWebApplicationFactory
 {
     public const string ApplicationToken = "application-directory-token";
     public const string ServiceResourceToken = "service-resource-directory-token";
@@ -117,6 +117,7 @@ public sealed class OpenApiFactory : WebApplicationFactory<AppWebModule>
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        base.ConfigureWebHost(builder);
         builder.UseEnvironment("Development")
             .UseTestSetting("BootstrapAdmin:Username", string.Empty)
             .UseTestSetting("BootstrapAdmin:Password", string.Empty)

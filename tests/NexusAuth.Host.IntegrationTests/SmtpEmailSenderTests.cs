@@ -12,6 +12,10 @@ namespace NexusAuth.Host.IntegrationTests;
 
 public sealed class SmtpEmailSenderTests(ITestOutputHelper output)
 {
+    private const string LiveTestOptInVariable = "NEXUSAUTH_RUN_LIVE_SMTP_TEST";
+    private const string PlaceholderUsername = "your-qq-number@qq.com";
+    private const string PlaceholderRecipient = "recipient@example.invalid";
+
     [Fact]
     public void Disabled_smtp_does_not_require_connection_settings()
     {
@@ -120,6 +124,13 @@ public sealed class SmtpEmailSenderTests(ITestOutputHelper output)
     [Fact]
     public async Task Configured_live_qq_smtp_can_send_test_message()
     {
+        if (!string.Equals(Environment.GetEnvironmentVariable(LiveTestOptInVariable), "true",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            output.WriteLine($"未发送：真实 SMTP 测试需显式设置 {LiveTestOptInVariable}=true。");
+            return;
+        }
+
         var localConfig = Path.Combine(AppContext.BaseDirectory, "smtp.qq.local.json");
         if (!File.Exists(localConfig))
         {
@@ -130,10 +141,14 @@ public sealed class SmtpEmailSenderTests(ITestOutputHelper output)
         var credentials = JsonSerializer.Deserialize<QqSmtpCredentials>(await File.ReadAllTextAsync(localConfig));
         if (credentials is null
             || string.IsNullOrWhiteSpace(credentials.Username)
-            || credentials.Username == "your-qq-number@qq.com"
-            || string.IsNullOrWhiteSpace(credentials.AuthorizationCode))
+            || string.Equals(credentials.Username, PlaceholderUsername, StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(credentials.AuthorizationCode)
+            || string.IsNullOrWhiteSpace(credentials.Recipient)
+            || string.Equals(credentials.Recipient, PlaceholderRecipient, StringComparison.OrdinalIgnoreCase))
         {
-            output.WriteLine("未发送：请在 smtp.qq.local.json 中填写 QQ 发件邮箱和 SMTP 授权码。");
+            output.WriteLine(
+                "未发送：smtp.qq.local.json 需提供有效 Username、AuthorizationCode 和 Recipient；" +
+                $"Recipient 不能为空或仍为 {PlaceholderRecipient}。");
             return;
         }
 
@@ -154,11 +169,11 @@ public sealed class SmtpEmailSenderTests(ITestOutputHelper output)
         var sender = new SmtpEmailSender(Options.Create(options),
             new MailKitSmtpTransport(NullLogger<MailKitSmtpTransport>.Instance),
             NullLogger<SmtpEmailSender>.Instance);
-        await sender.SendAsync("18790997531@163.com", "NexusAuth QQ SMTP test", "NexusAuth QQ SMTP delivery test.");
-        output.WriteLine("QQ SMTP 已完成发送，收件人：18790997531@163.com。");
+        await sender.SendAsync(credentials.Recipient, "NexusAuth QQ SMTP test", "NexusAuth QQ SMTP delivery test.");
+        output.WriteLine("QQ SMTP 测试邮件已完成发送。");
     }
 
-    private sealed record QqSmtpCredentials(string Username, string AuthorizationCode);
+    private sealed record QqSmtpCredentials(string Username, string AuthorizationCode, string Recipient);
 
     private static SmtpOptions ValidOptions(int port, string security) => new()
     {

@@ -13,11 +13,11 @@ using Xunit;
 
 namespace NexusAuth.Host.IntegrationTests;
 
-public sealed class ProviderHostTests : IClassFixture<WebApplicationFactory<AppWebModule>>
+public sealed class ProviderHostTests : IClassFixture<SyntheticHostWebApplicationFactory>
 {
     private readonly WebApplicationFactory<AppWebModule> factory;
 
-    public ProviderHostTests(WebApplicationFactory<AppWebModule> factory)
+    public ProviderHostTests(SyntheticHostWebApplicationFactory factory)
     {
         this.factory = factory.WithWebHostBuilder(builder => builder
             .UseEnvironment("Development")

@@ -15,6 +15,21 @@ var appSettingsConfiguration = new ConfigurationBuilder()
     .Build();
 builder.Configuration.Sources.Clear();
 builder.Configuration.AddConfiguration(appSettingsConfiguration);
+// Only database and signing configuration are overridden from the environment; other settings
+// continue to come from the explicitly selected appsettings files.
+var secretOverrides = new Dictionary<string, string?>();
+foreach (var (variable, key) in new[]
+{
+    ("ConnectionStrings__Default", "ConnectionStrings:Default"),
+    ("Jwt__SigningPassword", "Jwt:SigningPassword"),
+    ("Jwt__SigningPath", "Jwt:SigningPath")
+})
+{
+    var value = Environment.GetEnvironmentVariable(variable);
+    if (value is not null)
+        secretOverrides[key] = value;
+}
+builder.Configuration.AddInMemoryCollection(secretOverrides);
 if (!string.IsNullOrWhiteSpace(listenUrls))
     builder.WebHost.UseUrls(listenUrls);
 builder.AddLuckSerilog();

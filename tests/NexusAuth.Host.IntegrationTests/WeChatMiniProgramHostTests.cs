@@ -414,6 +414,7 @@ public sealed class WeChatMiniProgramHostTests
     }
     private sealed class Harness : IDisposable
     {
+        private readonly SyntheticHostWebApplicationFactory baseFactory;
         public string ClientId { get; } = $"miniapp-{Guid.NewGuid():N}";
         public string AppId { get; } = $"wx-{Guid.NewGuid():N}";
         public string OpenId { get; } = $"openid-{Guid.NewGuid():N}";
@@ -422,10 +423,10 @@ public sealed class WeChatMiniProgramHostTests
         private Harness()
         {
             Upstream = new(OpenId);
-            Factory = new WebApplicationFactory<AppWebModule>().WithWebHostBuilder(builder => builder
+            baseFactory = new SyntheticHostWebApplicationFactory(Connection());
+            Factory = baseFactory.WithWebHostBuilder(builder => builder
                 .UseEnvironment("Development")
                 .UseTestSetting("Smtp:Enabled", "false")
-                .UseTestSetting("ConnectionStrings:Default", Connection())
                 .UseTestSetting("WeChat:MiniProgram:Enabled", "true")
                 .UseTestSetting("WeChat:MiniProgram:ClientId", ClientId)
                 .UseTestSetting("WeChat:MiniProgram:AppId", AppId)
@@ -471,7 +472,12 @@ public sealed class WeChatMiniProgramHostTests
                 values.Add(new("nickname", nickname));
             return client.PostAsync("/connect/token", new FormUrlEncodedContent(values));
         }
-        public void Dispose() { Factory.Dispose(); Upstream.Dispose(); }
+        public void Dispose()
+        {
+            Factory.Dispose();
+            baseFactory.Dispose();
+            Upstream.Dispose();
+        }
     }
     private sealed class UpstreamHandler(string openId) : HttpMessageHandler
     {
