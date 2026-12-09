@@ -200,6 +200,8 @@ public sealed class WorkbenchBffAuthenticationTests
         return new WebApplicationFactory<WorkbenchApiModule>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Testing")
+                .UseSetting("ConnectionStrings:Default",
+                    "Host=127.0.0.1;Port=1;Database=workbench_tests;Username=test;Password=test;Timeout=1")
                 .UseSetting("Auth:Authority", Authority)
                 .UseSetting("Auth:Audience", Audience)
                 .UseSetting("Auth:ClientId", ClientId)

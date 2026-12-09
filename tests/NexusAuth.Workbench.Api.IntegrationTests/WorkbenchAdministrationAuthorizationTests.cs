@@ -222,6 +222,109 @@ public sealed class WorkbenchAdministrationAuthorizationTests(
     }
 
     [Theory]
+    [InlineData(
+        "ABCDEF12-3456-789A-BCDE-F0123456789A",
+        "abcdef12-3456-789a-bcde-f0123456789a")]
+    [InlineData(
+        "{abcdef12-3456-789a-bcde-f0123456789a}",
+        "ABCDEF123456789ABCDEF0123456789A")]
+    [InlineData(
+        "  abcdef12-3456-789a-bcde-f0123456789a  ",
+        "abcdef123456789abcdef0123456789a")]
+    public async Task Client_credentials_subject_colliding_with_a_user_guid_cannot_access_management(
+        string subject,
+        string clientId)
+    {
+        using var configured = new WorkbenchAdministrationAuthorizationFixture(clientId);
+        var token = configured.CreateBearerToken(
+            WorkbenchAdministrationAuthorizationFixture.CollisionAdministratorId,
+            clientId: clientId,
+            subjectOverride: subject);
+        using var client = configured.CreateClientWithBearerToken(token);
+
+        using var response = await client.GetAsync("/api/users");
+        using var me = await client.GetAsync("/api/auth/me");
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, me.StatusCode);
+        using var body = JsonDocument.Parse(await me.Content.ReadAsStringAsync());
+        Assert.True(body.RootElement.GetProperty("isAuthenticated").GetBoolean());
+        Assert.False(body.RootElement.GetProperty("isAdministrator").GetBoolean());
+    }
+
+    [Fact]
+    public async Task A_user_token_for_a_different_guid_client_is_allowed()
+    {
+        var clientId = Guid.NewGuid().ToString("N").ToUpperInvariant();
+        using var configured = new WorkbenchAdministrationAuthorizationFixture(clientId);
+        var token = configured.CreateBearerToken(
+            WorkbenchAdministrationAuthorizationFixture.AdministratorId,
+            clientId: clientId);
+        using var client = configured.CreateClientWithBearerToken(token);
+
+        using var response = await client.GetAsync("/api/users");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("missing_subject")]
+    [InlineData("missing_client_id")]
+    [InlineData("duplicate_subject")]
+    [InlineData("duplicate_client_id")]
+    public async Task Ambiguous_subject_or_client_claims_are_rejected(string claimCase)
+    {
+        var includeSubject = claimCase != "missing_subject";
+        var clientId = claimCase == "missing_client_id"
+            ? null
+            : WorkbenchAdministrationAuthorizationFixture.CollisionAdministratorId.ToString("D");
+        var additionalClaims = claimCase switch
+        {
+            "duplicate_subject" => new[]
+            {
+                new System.Security.Claims.Claim("sub", Guid.NewGuid().ToString()),
+            },
+            "duplicate_client_id" => new[]
+            {
+                new System.Security.Claims.Claim("client_id", Guid.NewGuid().ToString()),
+            },
+            _ => null,
+        };
+        using var configured = new WorkbenchAdministrationAuthorizationFixture(
+            clientId ?? "ambiguous-claim-client");
+        var token = configured.CreateBearerToken(
+            WorkbenchAdministrationAuthorizationFixture.CollisionAdministratorId,
+            clientId: clientId,
+            includeSubject: includeSubject,
+            additionalClaims: additionalClaims);
+        using var client = configured.CreateClientWithBearerToken(token);
+
+        using var response = await client.GetAsync("/api/users");
+
+        var expected = claimCase is "missing_subject" or "missing_client_id" or "duplicate_subject"
+            ? HttpStatusCode.Unauthorized
+            : HttpStatusCode.Forbidden;
+        Assert.Equal(expected, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Management_authorization_allows_admin_bearer_and_cookie_but_rejects_an_ordinary_user()
+    {
+        using var adminBearer = fixture.CreateBearerClient(
+            WorkbenchAdministrationAuthorizationFixture.AdministratorId);
+        using var adminCookie = fixture.CreateAnonymousClient();
+        using var adminSignIn = await adminCookie.GetAsync(
+            $"/__test/sign-in/{WorkbenchAdministrationAuthorizationFixture.AdministratorId}");
+        using var ordinaryBearer = fixture.CreateBearerClient(
+            WorkbenchAdministrationAuthorizationFixture.OrdinaryUserId);
+
+        Assert.Equal(HttpStatusCode.OK, adminSignIn.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await adminBearer.GetAsync("/api/users")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await adminCookie.GetAsync("/api/users")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await ordinaryBearer.GetAsync("/api/users")).StatusCode);
+    }
+
+    [Theory]
     [InlineData("nexusauth.workbench")]
     [InlineData("  nexusauth.workbench  ")]
     public async Task Bearer_client_validation_uses_normalized_configuration(string configuredClientId)

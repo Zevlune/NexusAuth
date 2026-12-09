@@ -1,6 +1,9 @@
 using NexusAuth.Shared.Email;
 using Microsoft.EntityFrameworkCore.Metadata;
 using System.Reflection;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -13,12 +16,147 @@ using NexusAuth.Application.Users;
 using NexusAuth.Domain.AggregateRoots.Users;
 using NexusAuth.Domain.Repositories;
 using NexusAuth.Application.Services.Email;
+using Npgsql;
 using Xunit;
 
 namespace NexusAuth.Host.IntegrationTests;
 
 public sealed class EmailAccountServiceSecurityTests
 {
+    [Fact]
+    public void Binding_distinguishes_epoch_revisions_within_the_same_second()
+    {
+        var fixture = new Fixture();
+        var instant = new DateTimeOffset(2026, 12, 9, 6, 30, 15, TimeSpan.Zero).AddTicks(4_000_000);
+
+        fixture.User.InvalidateTokens(instant);
+        var firstEpoch = fixture.User.TokenInvalidBefore!.Value;
+        var firstBinding = EmailAccountService.Binding(fixture.User);
+
+        fixture.User.InvalidateTokens(instant);
+        var secondEpoch = fixture.User.TokenInvalidBefore!.Value;
+        var secondBinding = EmailAccountService.Binding(fixture.User);
+
+        Assert.Equal(firstEpoch.ToUnixTimeSeconds(), secondEpoch.ToUnixTimeSeconds());
+        Assert.NotEqual(firstEpoch.UtcTicks, secondEpoch.UtcTicks);
+        Assert.NotEqual(firstBinding, secondBinding);
+    }
+
+    [Fact]
+    public void Binding_treats_utc_and_offset_representations_of_the_same_instant_as_equal()
+    {
+        var fixture = new Fixture();
+        var instant = new DateTimeOffset(2026, 12, 9, 14, 30, 15, TimeSpan.FromHours(8))
+            .AddTicks(1_234_560);
+        fixture.User.InvalidateTokens(instant);
+        var utcBinding = EmailAccountService.Binding(fixture.User);
+
+        var equivalent = fixture.User.TokenInvalidBefore!.Value.ToOffset(TimeSpan.FromHours(-5));
+        SetTokenEpoch(fixture.User, equivalent);
+
+        Assert.Equal(TimeSpan.FromHours(-5), fixture.User.TokenInvalidBefore!.Value.Offset);
+        Assert.Equal(utcBinding, EmailAccountService.Binding(fixture.User));
+    }
+
+    [Fact]
+    public void Binding_gives_a_null_token_epoch_its_own_representation()
+    {
+        var fixture = new Fixture();
+
+        Assert.Null(fixture.User.TokenInvalidBefore);
+        var withoutEpoch = EmailAccountService.Binding(fixture.User);
+
+        fixture.User.InvalidateTokens(new DateTimeOffset(2026, 12, 9, 6, 30, 15, TimeSpan.Zero));
+
+        Assert.NotEqual(withoutEpoch, EmailAccountService.Binding(fixture.User));
+    }
+
+    [Theory]
+    [InlineData("en-US")]
+    [InlineData("zh-CN")]
+    [InlineData("ar-SA")]
+    public void Binding_is_culture_independent(string cultureName)
+    {
+        var fixture = new Fixture();
+        fixture.User.InvalidateTokens(new DateTimeOffset(2026, 12, 9, 6, 30, 15, TimeSpan.Zero));
+        var expected = EmailAccountService.Binding(fixture.User);
+        var originalCulture = CultureInfo.CurrentCulture;
+
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(cultureName);
+            Assert.Equal(expected, EmailAccountService.Binding(fixture.User));
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Binding_survives_postgresql_microsecond_round_trip(bool _)
+    {
+        await using var context = CreatePostgreSqlContext();
+        await using var transaction = await context.Database.BeginTransactionAsync();
+        var user = User.Create(
+            $"binding-{Guid.NewGuid():N}",
+            "Test-password-only-123!",
+            "Binding precision",
+            "binding@example.test");
+        context.Add(user);
+        await context.SaveChangesAsync();
+
+        var now = new DateTimeOffset(2026, 12, 9, 14, 30, 15, TimeSpan.FromHours(8))
+            .AddTicks(1_234_569);
+        user.InvalidateTokens(now);
+        var expectedTicks = now.UtcTicks - now.UtcTicks % TimeSpan.TicksPerMicrosecond;
+        Assert.Equal(expectedTicks, user.TokenInvalidBefore!.Value.UtcTicks);
+        var expectedBinding = EmailAccountService.Binding(user);
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        var stored = await context.Users.SingleAsync(value => value.Id == user.Id);
+
+        Assert.Equal(TimeSpan.Zero, stored.TokenInvalidBefore!.Value.Offset);
+        Assert.Equal(expectedTicks, stored.TokenInvalidBefore.Value.UtcTicks);
+        Assert.Equal(expectedBinding, EmailAccountService.Binding(stored));
+    }
+
+    [Fact]
+    public async Task Login_code_is_consumed_once()
+    {
+        var fixture = new Fixture();
+        await fixture.Service.SendPublicAsync("user@example.test", "login", default);
+        var code = fixture.Sender.LastCode;
+
+        Assert.Same(fixture.User, await fixture.Service.AuthenticateAsync(
+            "user@example.test", code, default));
+        Assert.Null(await fixture.Service.AuthenticateAsync(
+            "user@example.test", code, default));
+    }
+
+    [Fact]
+    public async Task Legacy_unversioned_code_is_invalid_and_a_new_code_can_be_requested()
+    {
+        var fixture = new Fixture();
+        var legacyBinding = LegacyBinding(fixture.User);
+        await fixture.Codes.SendAsync("user@example.test", "login", legacyBinding, default);
+        var legacyCode = fixture.Sender.LastCode;
+
+        Assert.NotEqual(legacyBinding, EmailAccountService.Binding(fixture.User));
+        Assert.Null(await fixture.Service.AuthenticateAsync(
+            "user@example.test", legacyCode, default));
+
+        fixture.Clock.Advance(TimeSpan.FromSeconds(fixture.Codes.CooldownSeconds));
+        await fixture.Service.SendPublicAsync("user@example.test", "login", default);
+        var replacementCode = fixture.Sender.LastCode;
+
+        Assert.Same(fixture.User, await fixture.Service.AuthenticateAsync(
+            "user@example.test", replacementCode, default));
+    }
+
     [Fact]
     public async Task Verification_send_requires_password_and_enabled_totp()
     {
@@ -317,6 +455,7 @@ public sealed class EmailAccountServiceSecurityTests
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 Options.Create(new SmtpOptions { Enabled = true }),
                 Clock);
+            Codes = codes;
             Service = new EmailAccountService(
                 users, userService, codes, policy, totp, tokens, sessions,
                 NullLogger<EmailAccountService>.Instance);
@@ -325,6 +464,7 @@ public sealed class EmailAccountServiceSecurityTests
         public User User { get; }
         public RecordingSender Sender { get; } = new();
         public ManualTimeProvider Clock { get; } = new();
+        public EmailVerificationCodeService Codes { get; }
         public EmailAccountService Service { get; }
         public bool TotpValid { get; set; }
         public int UserUpdates { get; private set; }
@@ -337,6 +477,29 @@ public sealed class EmailAccountServiceSecurityTests
             return null;
         }
     }
+
+    private static NexusAuth.Persistence.DbContext CreatePostgreSqlContext()
+    {
+        var connectionString = Environment.GetEnvironmentVariable(PostgreSqlTimestampTests.ConnectionVariable)
+            ?? throw new InvalidOperationException(
+                $"Set {PostgreSqlTimestampTests.ConnectionVariable} to an isolated test database.");
+        var settings = new NpgsqlConnectionStringBuilder(connectionString);
+        if (settings.Host is not "localhost" and not "127.0.0.1"
+            || settings.Database?.EndsWith("_utc_regression", StringComparison.Ordinal) != true)
+            throw new InvalidOperationException(
+                "Email binding regressions require a local database ending in _utc_regression.");
+        return new NexusAuth.Persistence.DbContext(
+            new DbContextOptionsBuilder<NexusAuth.Persistence.DbContext>()
+                .UseNpgsql(connectionString)
+                .Options);
+    }
+
+    private static void SetTokenEpoch(User user, DateTimeOffset? value) =>
+        typeof(User).GetProperty(nameof(User.TokenInvalidBefore))!.SetValue(user, value);
+
+    private static string LegacyBinding(User user) => user.Id + ":" + Convert.ToHexString(
+        SHA256.HashData(Encoding.UTF8.GetBytes(
+            user.PasswordHash + ":" + user.Email + ":" + user.TokenInvalidBefore?.ToUnixTimeSeconds())));
 
     private sealed class RecordingSender : IEmailSender
     {

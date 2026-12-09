@@ -185,6 +185,8 @@ docker compose exec -T db \
 
 迁移文件为 [`database/migrations/20261205_01_email_verification_state.sql`](../database/migrations/20261205_01_email_verification_state.sql)，是只新增验证码挑战表和相关索引的增量迁移，可重复执行。迁移不会创建或删除历史 `nexusauth.email_verification_rate_limits` 表；已有该表的数据库会保留其中数据，新版本不再读取、写入或清理该表。所有提供邮箱验证码服务的实例都必须升级并连接同一数据库及 `nexusauth` schema；切换期间不要混跑旧的进程内存验证码版本和新的数据库挑战版本。各实例应通过 NTP 等方式保持系统时间同步，因为挑战到期时间按应用提供的 UTC 时间计算。运行时数据库账号需要验证码挑战表的常规 DML 与清理删除权限；执行迁移或初始化还需要在 `nexusauth` schema 中创建表和索引的权限。
 
+邮箱验证码绑定从版本化格式开始生效后，升级前签发且尚未消费的验证码会失效；升级后用户需要重新申请验证码。多实例部署应协调切换所有 Host 实例，避免新旧版本混跑导致验证码在不同实例间无法验证。该绑定格式调整不新增数据库表或外键，也不需要额外迁移。
+
 本次迁移不需要新增 SMTP 配置。发送冷却仍按 `Smtp:VerificationCodeCooldownSeconds` 配置，默认 60 秒；每封邮箱每小时最多发送 10 封的限制由当前 Host 进程内存维护，两种限制均不跨节点共享，重启后清零。
 
 Host 的认证数据清理会随 `DataRetention` 配置运行：默认每 5 分钟批量删除已过期验证码挑战。关闭 `DataRetention:Enabled` 会停止这项清理。历史邮箱限流表不会由新版本自动清理或删除。
