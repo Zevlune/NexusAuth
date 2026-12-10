@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using System.Security.Cryptography;
 using System.Text;
+using System.Globalization;
 using NexusAuth.Application.Users;
 using NexusAuth.Application.Services.Security;
 using NexusAuth.Application.Services.Sessions;
@@ -25,8 +26,26 @@ public sealed class EmailAccountService(
     public bool IsAvailable => codes.IsAvailable;
     public int CooldownSeconds => codes.CooldownSeconds;
     public int LifetimeMinutes => codes.LifetimeMinutes;
-    public static string Binding(User user) => user.Id + ":" + Convert.ToHexString(
-        SHA256.HashData(Encoding.UTF8.GetBytes(user.PasswordHash + ":" + user.Email + ":" + user.TokenInvalidBefore?.ToUnixTimeSeconds())));
+
+    private const string BindingVersion = "v2";
+
+    public static string Binding(User user)
+    {
+        // The version and length-prefixed fields are part of the persisted challenge identity.
+        // Changing this format invalidates codes that have already been issued.
+        var tokenEpoch = user.TokenInvalidBefore is { } invalidBefore
+            ? "utc-ticks:" + invalidBefore.UtcTicks.ToString(CultureInfo.InvariantCulture)
+            : "null";
+        var material = JoinBindingFields(
+            "nexus-auth/email-account-binding",
+            BindingVersion,
+            user.Id.ToString("D"),
+            user.PasswordHash,
+            user.Email,
+            tokenEpoch);
+        var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(material)));
+        return $"{BindingVersion}:{user.Id:D}:{digest}";
+    }
 
     public async Task SendPublicAsync(string email, string purpose, CancellationToken ct)
     {
@@ -158,5 +177,24 @@ public sealed class EmailAccountService(
         return recovery is null
             ? Task.FromResult(false)
             : recovery.RedeemAsync(userId, normalized, ct);
+    }
+
+    private static string JoinBindingFields(params string?[] fields)
+    {
+        var builder = new StringBuilder();
+        foreach (var field in fields)
+        {
+            if (field is null)
+            {
+                builder.Append("-;");
+                continue;
+            }
+
+            builder.Append(field.Length.ToString(CultureInfo.InvariantCulture));
+            builder.Append(':');
+            builder.Append(field);
+        }
+
+        return builder.ToString();
     }
 }

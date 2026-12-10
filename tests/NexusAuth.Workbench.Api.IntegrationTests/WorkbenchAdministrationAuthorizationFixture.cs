@@ -36,6 +36,7 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
     public static readonly Guid OrdinaryUserId = Guid.Parse("22222222-2222-2222-2222-222222222222");
     public static readonly Guid InactiveUserId = Guid.Parse("33333333-3333-3333-3333-333333333333");
     public static readonly Guid TargetUserId = Guid.Parse("44444444-4444-4444-4444-444444444444");
+    public static readonly Guid CollisionAdministratorId = Guid.Parse("abcdef12-3456-789a-bcde-f0123456789a");
 
     private const string Authority = "https://issuer.example.test";
     private const string Audience = "nexusauth.workbench.api";
@@ -60,6 +61,8 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
     {
         var administrator = User.Create("administrator", "test-password", "Administrator");
         administrator.MarkAsSystemAccount();
+        var collisionAdministrator = User.Create("collision-administrator", "test-password", "Collision Administrator");
+        collisionAdministrator.MarkAsSystemAccount();
         var ordinary = User.Create("ordinary", "test-password", "Ordinary User");
         var inactive = User.Create("inactive", "test-password", "Inactive User");
         inactive.UpdateScimProfile(inactive.Username, inactive.Nickname, isActive: false);
@@ -69,6 +72,7 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
         users = new Dictionary<Guid, User>
         {
             [AdministratorId] = administrator,
+            [CollisionAdministratorId] = collisionAdministrator,
             [OrdinaryUserId] = ordinary,
             [InactiveUserId] = inactive,
             [TargetUserId] = target,
@@ -90,6 +94,9 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
         factory = new WebApplicationFactory<WorkbenchApiModule>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Testing")
+                .UseSetting(
+                    "ConnectionStrings:Default",
+                    "Host=127.0.0.1;Port=1;Database=workbench_tests;Username=test;Password=test;Timeout=1")
                 .UseSetting("Auth:Authority", Authority)
                 .UseSetting("Auth:Audience", Audience)
                 .UseSetting("Auth:ClientId", configuredClientId)
@@ -195,20 +202,26 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
         DateTimeOffset? notBefore = null,
         DateTimeOffset? expires = null,
         SecurityKey? signingKeyOverride = null,
-        string? jti = null)
+        string? jti = null,
+        string? subjectOverride = null,
+        bool includeSubject = true,
+        IEnumerable<Claim>? additionalClaims = null)
     {
         var issuedAt = DateTimeOffset.UtcNow;
         var claims = new List<Claim>
         {
-            new("sub", userId.ToString()),
             new("name", users[userId].Nickname),
             new("iat", issuedAt.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
             new("jti", jti ?? Guid.NewGuid().ToString()),
         };
+        if (includeSubject)
+            claims.Add(new Claim("sub", subjectOverride ?? userId.ToString()));
         if (tokenUse is not null)
             claims.Add(new Claim("token_use", tokenUse));
         if (clientId is not null)
             claims.Add(new Claim("client_id", clientId));
+        if (additionalClaims is not null)
+            claims.AddRange(additionalClaims);
 
         var token = new JwtSecurityToken(
             issuer ?? Authority,

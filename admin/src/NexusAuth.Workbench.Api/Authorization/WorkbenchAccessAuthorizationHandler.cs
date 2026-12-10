@@ -1,4 +1,3 @@
-using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using NexusAuth.Domain.Repositories;
 
@@ -15,8 +14,8 @@ public sealed class WorkbenchAccessAuthorizationHandler(IUserRepository users)
         if (context.User.Identity?.IsAuthenticated != true)
             return;
 
-        var subject = context.User.FindFirst("sub")?.Value
-            ?? context.User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        if (!WorkbenchUserClaimReader.TryGetUserSubject(context.User, out var subject))
+            return;
         if (!Guid.TryParse(subject, out var userId))
             return;
 
