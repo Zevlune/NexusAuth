@@ -94,7 +94,6 @@ public class AppWebModule : LuckAppModule
         services.AddOptions<SliderCaptchaOptions>()
             .Bind(configuration.GetSection(SliderCaptchaOptions.SectionName))
             .ValidateOnStart();
-        services.AddMemoryCache();
         services.AddScoped<IConsentStore, ConsentStore>();
         services.AddScoped<IAuthorizationReauthenticationStore, AuthorizationReauthenticationStore>();
         services.AddOptions<TotpOptions>()

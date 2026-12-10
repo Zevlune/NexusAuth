@@ -80,7 +80,7 @@
             try {
                 const start = await post('/account/PasskeyEnrollment?handler=Options', { enrollmentToken });
                 const credential = await navigator.credentials.create({ publicKey: createOptions(start.publicKey) });
-                const complete = await post('/account/PasskeyEnrollment?handler=Verify', { flowToken: start.flowToken, credential: serializeCreation(credential), displayName: document.getElementById('passkey-name').value.trim() || 'Passkey' });
+                const complete = await post('/account/PasskeyEnrollment?handler=Verify', { enrollmentToken, flowToken: start.flowToken, credential: serializeCreation(credential), displayName: document.getElementById('passkey-name').value.trim() || 'Passkey' });
                 window.location.assign(complete.redirectUrl);
             } catch (exception) {
                 error.textContent = exception.message || '无法创建 Passkey。'; error.style.display = 'block'; button.disabled = false;

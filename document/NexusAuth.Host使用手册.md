@@ -1108,18 +1108,50 @@ Open API 凭证有两种目标类型，不能交叉使用：
 
 凭证校验由 [`OpenApiCredentialService.cs`](../src/NexusAuth.Application/Services/OpenApi/OpenApiCredentialService.cs) 完成。`OpenApiCredential` 的实体定义见 [`src/NexusAuth.Domain/Entities/OpenApiCredential.cs`](../src/NexusAuth.Domain/Entities/OpenApiCredential.cs)。
 
-读取应用目录：
+读取完整应用目录（旧版无分页调用）：
 
 ```bash
 curl -sS 'http://localhost:5100/openapi/v1/applications?keyword=permission' \
   -H 'Authorization: Bearer <application:read-token>'
 ```
 
-读取服务资源目录：
+读取完整服务资源目录（旧版无分页调用）：
 
 ```bash
 curl -sS 'http://localhost:5100/openapi/v1/service-resources' \
   -H 'Authorization: Bearer <service_resource:read-token>'
+```
+
+同时省略 `page` 和 `pageSize` 时，接口继续返回完整目录数组且不返回分页头；这是原有完整目录语义，不会截断到固定条数，旧调用无需修改。需要有界结果的客户端应显式传入 `page` 或 `pageSize`：
+
+```bash
+curl -sS -i 'http://localhost:5100/openapi/v1/applications?keyword=permission&page=1&pageSize=100' \
+  -H 'Authorization: Bearer <application:read-token>'
+
+curl -sS -i 'http://localhost:5100/openapi/v1/service-resources?keyword=permission&page=1&pageSize=100' \
+  -H 'Authorization: Bearer <service_resource:read-token>'
+```
+
+分页迁移时，程序化客户端应保留原有 `keyword` 和凭证，从 `page=1` 开始逐页读取，并根据 `X-Total-Pages` 继续到最后一页；也可以在读到空页时停止：
+
+```js
+const keyword = "permission";
+const openApiToken = "<application:read-token>";
+let page = 1;
+while (true) {
+  const response = await fetch(
+    `http://localhost:5100/openapi/v1/applications?keyword=${encodeURIComponent(keyword)}&page=${page}&pageSize=100`,
+    { headers: { Authorization: `Bearer ${openApiToken}` } }
+  );
+  if (!response.ok) throw new Error(`Open API returned ${response.status}`);
+  const items = await response.json();
+  if (items.length === 0) break;
+
+  process(items);
+  const totalPages = Number(response.headers.get("X-Total-Pages"));
+  if (page >= totalPages) break;
+  page += 1;
+}
 ```
 
 返回内容：
@@ -1129,6 +1161,10 @@ curl -sS 'http://localhost:5100/openapi/v1/service-resources' \
 
 行为：
 
+- `page` 与 `pageSize` 都不存在时，调用 `GetAllAsync(keyword, isActive: true)` 并返回完整数组；
+- 只要 `page` 或 `pageSize` 任一存在，就启用分页；省略的 `page` 默认为 1，省略的 `pageSize` 默认为 100；
+- `page <= 0` 归一化为 1，`pageSize <= 0` 归一化为 1，`pageSize` 最大为 100；
+- 仅分页响应返回 `X-Total-Count`、`X-Page`、`X-Page-Size`、`X-Total-Pages`；`X-Total-Pages` 为 `ceil(X-Total-Count / X-Page-Size)`，空结果也至少为 1；
 - 只返回启用状态的对象；
 - 不返回客户端 secret、redirect URI、allowed scope 等管理敏感字段；
 - token 无效、过期、撤销、目标类型不匹配时返回 `401 invalid_token`；

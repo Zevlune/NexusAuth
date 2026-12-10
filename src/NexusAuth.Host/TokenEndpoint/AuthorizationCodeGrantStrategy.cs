@@ -1,5 +1,6 @@
 using NexusAuth.Application.Services.Tokens;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using NexusAuth.Shared.DependencyInjection;
 using NexusAuth.Shared.OAuth;
@@ -15,7 +16,8 @@ public class AuthorizationCodeGrantStrategy(
     IClientService clientService,
     ISecurityPolicyService securityPolicyService,
     IOptions<JwtOptions> jwtOptions,
-    IGrantExchangeTransaction exchange)
+    IGrantExchangeTransaction exchange,
+    ILogger<AuthorizationCodeGrantStrategy> logger)
     : ITokenGrantStrategy
 {
     public async Task<IActionResult> ExecuteAsync(TokenGrantContext context, CancellationToken ct)
@@ -60,9 +62,11 @@ public class AuthorizationCodeGrantStrategy(
             TokenIssueResult accessTokenResult;
             string? refreshToken;
             string? idToken = null;
+            var issuanceStage = "access_token";
             try
             {
                 accessTokenResult = await tokenService.IssueAccessTokenWithMetadataAsync(result.ClientId, result.Scope, null, result.UserId, result.ClaimsJson, transactionCt);
+                issuanceStage = "refresh_token";
                 refreshToken = ShouldIssueRefreshToken(result.Scope)
                     ? await tokenService.IssueRefreshTokenAsync(result.ClientId, result.UserId, result.Scope, transactionCt, result.ClaimsJson)
                     : null;
@@ -70,6 +74,7 @@ public class AuthorizationCodeGrantStrategy(
                     .Contains(OidcScopes.OpenId, StringComparer.Ordinal);
                 if (includeIdToken)
                 {
+                    issuanceStage = "id_token";
                     // 中文注释：授权码里已经保存了 OIDC 上下文，这里在换 token 时继续带到 id_token 里。
                     idToken = await tokenService.IssueIdTokenAsync(
                         result.ClientId,
@@ -85,6 +90,12 @@ public class AuthorizationCodeGrantStrategy(
             }
             catch (TokenIssuanceException)
             {
+                logger.LogWarning(
+                    "Token issuance failed. GrantType={GrantType} ClientId={ClientId} UserId={UserId} Stage={Stage}",
+                    OAuthGrantTypes.AuthorizationCode,
+                    result.ClientId,
+                    result.UserId,
+                    issuanceStage);
                 return (TokenIssuanceFailed(), false);
             }
 

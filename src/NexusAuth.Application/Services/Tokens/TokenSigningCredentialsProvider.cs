@@ -85,6 +85,11 @@ public class TokenSigningCredentialsProvider : ITokenSigningCredentialsProvider,
             ValidIssuer = issuer,
             ValidateIssuerSigningKey = true,
             IssuerSigningKeys = _materials.Select(material => material.ValidationKey),
+            RequireSignedTokens = true,
+            ValidAlgorithms = _materials
+                .Select(material => material.Algorithm)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray(),
             ValidateAudience = !string.IsNullOrWhiteSpace(audience),
             ValidAudience = audience,
             ValidateLifetime = validateLifetime,

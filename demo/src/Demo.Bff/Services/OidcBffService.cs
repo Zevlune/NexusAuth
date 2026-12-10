@@ -100,6 +100,8 @@ public class OidcBffService
         if (session is null)
             return null;
 
+        var originalSubject = RequireSubject(session.User.Sub, "session userinfo");
+
         if (!IsExpired(session))
             return SessionRenewalResult.NotRefreshed(session, principal);
 
@@ -127,14 +129,35 @@ public class OidcBffService
         if (string.IsNullOrWhiteSpace(accessToken))
             return null;
 
+        var hasRefreshedIdToken = root.TryGetProperty("id_token", out var refreshedIdTokenElement)
+            && refreshedIdTokenElement.ValueKind is not JsonValueKind.Null;
+        var refreshedIdToken = hasRefreshedIdToken
+            ? refreshedIdTokenElement.GetString()
+            : null;
+        if (hasRefreshedIdToken)
+        {
+            if (string.IsNullOrWhiteSpace(refreshedIdToken))
+                throw new SecurityTokenValidationException("The refreshed id_token is empty.");
+
+            var validatedRefreshedIdToken = await ValidateIdTokenAsync(
+                discovery,
+                refreshedIdToken,
+                expectedNonce: null,
+                ct);
+            RequireMatchingSubject(originalSubject, validatedRefreshedIdToken.Subject, "refreshed id_token");
+        }
+
+        var refreshedUserInfo = await FetchUserInfoAsync(discovery.UserInfoEndpoint, accessToken, ct);
+        RequireMatchingSubject(originalSubject, refreshedUserInfo.Sub, "refreshed userinfo");
+
         var refreshed = session with
         {
             AccessToken = accessToken,
             RefreshToken = root.TryGetProperty("refresh_token", out var refreshedRt) ? refreshedRt.GetString() : session.RefreshToken,
-            IdToken = root.TryGetProperty("id_token", out var refreshedIdToken) ? refreshedIdToken.GetString() : session.IdToken,
+            IdToken = hasRefreshedIdToken ? refreshedIdToken : session.IdToken,
             ExpiresIn = root.TryGetProperty("expires_in", out var expiresIn) ? expiresIn.GetInt32() : session.ExpiresIn,
             IssuedAtUtc = DateTimeOffset.UtcNow,
-            User = await FetchUserInfoAsync(discovery.UserInfoEndpoint, accessToken, ct),
+            User = refreshedUserInfo,
         };
 
         var claims = new List<Claim>
@@ -153,34 +176,57 @@ public class OidcBffService
         return SessionRenewalResult.Refreshed(refreshed, refreshedPrincipal);
     }
 
-    public async Task<ValidatedIdToken> ValidateIdTokenAsync(DiscoveryDocument discovery, string idToken, string expectedNonce, CancellationToken ct)
+    public async Task<ValidatedIdToken> ValidateIdTokenAsync(
+        DiscoveryDocument discovery,
+        string idToken,
+        string? expectedNonce,
+        CancellationToken ct)
     {
         var client = _httpClientFactory.CreateClient();
         var jwksResponse = await client.GetAsync(discovery.JwksUri, ct);
         jwksResponse.EnsureSuccessStatusCode();
 
         var jwks = new JsonWebKeySet(await jwksResponse.Content.ReadAsStringAsync(ct));
-        var handler = new JwtSecurityTokenHandler();
+        // OAuth claim names are used directly by BFF flows; suppress the legacy SOAP claim mapping.
+        var handler = new JwtSecurityTokenHandler { MapInboundClaims = false };
         var principal = handler.ValidateToken(idToken, new TokenValidationParameters
         {
             ValidateIssuer = true,
-            ValidIssuer = discovery.Issuer,
+            ValidIssuer = Authority,
             ValidateAudience = true,
             ValidAudience = ClientId,
             ValidateIssuerSigningKey = true,
             IssuerSigningKeys = jwks.GetSigningKeys(),
+            RequireSignedTokens = true,
+            RequireExpirationTime = true,
+            ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
             ValidateLifetime = true,
             ClockSkew = TimeSpan.FromSeconds(30),
         }, out _);
 
-        var nonce = principal.FindFirst("nonce")?.Value;
-        if (!string.Equals(nonce, expectedNonce, StringComparison.Ordinal))
+        if (expectedNonce is not null
+            && !string.Equals(principal.FindFirst("nonce")?.Value, expectedNonce, StringComparison.Ordinal))
             throw new SecurityTokenValidationException("OIDC nonce validation failed.");
 
         return new ValidatedIdToken(
-            principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value,
+            RequireSubject(principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value, "id_token"),
             principal.FindFirst("name")?.Value,
             principal.FindFirst("preferred_username")?.Value);
+    }
+
+    public static void RequireMatchingSubject(string expectedSubject, string? actualSubject, string source)
+    {
+        RequireSubject(expectedSubject, "expected subject");
+        RequireSubject(actualSubject, source);
+        if (!string.Equals(expectedSubject, actualSubject, StringComparison.Ordinal))
+            throw new SecurityTokenValidationException($"The {source} subject does not match the authenticated session.");
+    }
+
+    private static string RequireSubject(string? subject, string source)
+    {
+        if (string.IsNullOrWhiteSpace(subject))
+            throw new SecurityTokenValidationException($"The {source} subject is missing.");
+        return subject;
     }
 
     public async Task<DemoUserInfo> FetchUserInfoAsync(string userInfoEndpoint, string accessToken, CancellationToken ct)

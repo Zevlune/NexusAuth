@@ -1,6 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
-using Microsoft.Extensions.Caching.Memory;
+using NexusAuth.Application.Services.Security;
 using NexusAuth.Shared.Email;
 
 namespace NexusAuth.Application.Services.Email;
@@ -9,8 +9,19 @@ namespace NexusAuth.Application.Services.Email;
 // deployment-wide limit when multiple hosts accept requests.
 public sealed class EmailSendRateLimiter : IDisposable
 {
-    private readonly MemoryCache cache = new(new MemoryCacheOptions { SizeLimit = 100_000 });
+    public const int DefaultCapacity = 100_000;
+
+    private readonly BoundedSecurityStateCache<SendState> cache;
     private readonly SemaphoreSlim[] locks = Enumerable.Range(0, 256).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+
+    public EmailSendRateLimiter() : this(DefaultCapacity)
+    {
+    }
+
+    public EmailSendRateLimiter(int capacity)
+    {
+        cache = new BoundedSecurityStateCache<SendState>(capacity);
+    }
 
     public async Task<EmailVerificationSendReservation> ReserveAsync(
         string email, DateTimeOffset now, TimeSpan cooldown, TimeSpan window, int maxSends,
@@ -22,8 +33,17 @@ public sealed class EmailSendRateLimiter : IDisposable
         await gate.WaitAsync(ct);
         try
         {
-            cache.TryGetValue(key, out SendState? state);
-            state ??= new SendState();
+            var lifetime = window > cooldown ? window : cooldown;
+            var isNewState = !cache.TryGet(key, now, lifetime, out var state);
+            if (isNewState)
+            {
+                state = new SendState();
+                if (!cache.TrySet(key, state, now, lifetime))
+                    throw new InvalidOperationException("Email send limiter capacity has been reached.");
+            }
+
+            if (state is null)
+                throw new InvalidOperationException("Email send limiter state is unavailable.");
             if (state.CooldownUntil > now)
                 return new EmailVerificationSendReservation(EmailVerificationSendStatus.Cooldown,
                     Math.Max(1, (int)Math.Ceiling((state.CooldownUntil - now).TotalSeconds)));
@@ -32,27 +52,31 @@ public sealed class EmailSendRateLimiter : IDisposable
             if (state.Sends.Count >= maxSends)
                 return new EmailVerificationSendReservation(EmailVerificationSendStatus.LimitReached);
 
-            // Reserve memory before creating a database challenge so a full
-            // cache cannot leave behind a challenge for an unsent email.
-            if (!cache.TryGetValue(key, out _))
+            EmailVerificationSendReservation result;
+            try
             {
-                cache.Set(key, state, new MemoryCacheEntryOptions
-                {
-                    Size = 1,
-                    SlidingExpiration = window > cooldown ? window : cooldown
-                });
-                if (!cache.TryGetValue(key, out _))
-                    throw new InvalidOperationException("Email send limiter capacity has been reached.");
+                // Reserve the challenge first; failed/existing reservations must not
+                // consume a send allowance. The stripe lock serializes local callers.
+                result = await reserveChallenge(ct);
+            }
+            catch
+            {
+                if (isNewState)
+                    cache.TryRemove(key, out _);
+                throw;
             }
 
-            // Reserve the challenge first; failed/existing reservations must not
-            // consume a send allowance. The stripe lock serializes local callers.
-            var result = await reserveChallenge(ct);
             if (result.Status != EmailVerificationSendStatus.Reserved)
+            {
+                if (isNewState)
+                    cache.TryRemove(key, out _);
                 return result;
+            }
 
             state.CooldownUntil = now + cooldown;
             state.Sends.Add(now);
+            if (!cache.TrySet(key, state, now, lifetime))
+                throw new InvalidOperationException("Email send limiter state expired while reserving a challenge.");
             return result;
         }
         finally
@@ -63,7 +87,6 @@ public sealed class EmailSendRateLimiter : IDisposable
 
     public void Dispose()
     {
-        cache.Dispose();
         foreach (var gate in locks) gate.Dispose();
     }
 

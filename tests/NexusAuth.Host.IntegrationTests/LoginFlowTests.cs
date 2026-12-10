@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.Options;
 using NexusAuth.Application.Users;
 using NexusAuth.Host.Authentication;
 using Xunit;
@@ -158,6 +159,56 @@ public sealed class LoginFlowTests
 
         Assert.True(protector.TryValidate(token, 123));
         Assert.False(protector.TryValidate(token, 123));
+    }
+
+    [Fact]
+    public void Slider_captcha_capacity_exhaustion_fails_closed_without_evicting_consumed_challenges()
+    {
+        var options = Options.Create(new SliderCaptchaOptions
+        {
+            ConsumedChallengeCacheCapacity = 2,
+            ChallengeLifetimeSeconds = 60
+        });
+        var protector = new SliderCaptchaChallengeProtector(
+            new EphemeralDataProtectionProvider(),
+            options);
+        var first = protector.Protect(new SliderCaptchaChallenge(120, "first"), TimeSpan.FromMinutes(1));
+        var second = protector.Protect(new SliderCaptchaChallenge(120, "second"), TimeSpan.FromMinutes(1));
+        var overflow = protector.Protect(new SliderCaptchaChallenge(120, "overflow"), TimeSpan.FromMinutes(1));
+
+        Assert.True(protector.TryValidate(first, 120));
+        Assert.True(protector.TryValidate(second, 120));
+        Assert.False(protector.TryValidate(overflow, 120));
+        Assert.False(protector.TryValidate(first, 120));
+        Assert.False(protector.TryValidate(second, 120));
+    }
+
+    [Fact]
+    public async Task Slider_captcha_concurrent_validation_has_exactly_one_winner()
+    {
+        var protector = new SliderCaptchaChallengeProtector(new EphemeralDataProtectionProvider());
+        var token = protector.Protect(new SliderCaptchaChallenge(120, "concurrent"), TimeSpan.FromMinutes(1));
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 32)
+            .Select(_ => Task.Run(() => protector.TryValidate(token, 120))));
+
+        Assert.Single(results, result => result);
+        Assert.Equal(31, results.Count(result => !result));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1_000_001)]
+    public void Slider_captcha_rejects_out_of_range_consumption_cache_capacity(int capacity)
+    {
+        var result = new SliderCaptchaOptionsValidator().Validate(null, new SliderCaptchaOptions
+        {
+            ConsumedChallengeCacheCapacity = capacity
+        });
+
+        Assert.True(result.Failed);
+        Assert.Contains(result.Failures, failure =>
+            failure.Contains(nameof(SliderCaptchaOptions.ConsumedChallengeCacheCapacity), StringComparison.Ordinal));
     }
 
     [Fact]

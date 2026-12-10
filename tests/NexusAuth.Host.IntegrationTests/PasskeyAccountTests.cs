@@ -1,5 +1,6 @@
 using System.Net;
 using System.Security.Claims;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authentication;
@@ -42,6 +43,18 @@ public sealed class PasskeyAccountTests
             new Dictionary<string, string> { ["DisplayName"] = "Laptop", ["CredentialId"] = Guid.NewGuid().ToString() }));
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Equal(0, harness.Mutations);
+    }
+
+    [Fact]
+    public async Task Enrollment_json_posts_without_antiforgery_are_rejected()
+    {
+        using var harness = new Harness();
+        using var client = harness.Factory.CreateClient();
+        var response = await client.PostAsync(
+            "/account/PasskeyEnrollment?handler=Options",
+            new StringContent("""{"enrollmentToken":"synthetic"}""", Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
     }
 
     [Theory]

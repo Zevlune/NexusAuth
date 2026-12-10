@@ -8,6 +8,7 @@ namespace NexusAuth.Extension;
 public sealed class InMemoryFlowStateStore : IFlowStateStore, IDisposable
 {
     private readonly Dictionary<string, InMemoryFlowStateStoreEntry> entries = new(StringComparer.Ordinal);
+    private readonly SortedDictionary<DateTimeOffset, HashSet<string>> expiryIndex = new();
     private readonly object gate = new();
     private readonly TimeProvider clock;
     private readonly TimeSpan lifetime;
@@ -52,15 +53,16 @@ public sealed class InMemoryFlowStateStore : IFlowStateStore, IDisposable
 
         lock (gate)
         {
-            CleanupExpired();
+            var now = clock.GetUtcNow();
+            CleanupExpired(now);
             if (entries.Count >= capacity)
                 throw new FlowStateCapacityExceededException();
-            if (!entries.TryAdd(
-                    state,
-                    new InMemoryFlowStateStoreEntry(flowState, clock.GetUtcNow() + lifetime)))
-            {
+
+            var expiresAt = now + lifetime;
+            if (!entries.TryAdd(state, new InMemoryFlowStateStoreEntry(flowState, expiresAt)))
                 throw new InvalidOperationException("Login state already exists.");
-            }
+
+            AddToExpiryIndex(expiresAt, state);
         }
 
         return Task.CompletedTask;
@@ -83,14 +85,14 @@ public sealed class InMemoryFlowStateStore : IFlowStateStore, IDisposable
 
             if (entry.ExpiresAt <= clock.GetUtcNow())
             {
-                entries.Remove(state);
+                RemoveEntry(state, entry);
                 return Task.FromResult<FlowState?>(null);
             }
 
             if (!FixedTimeEquals(entry.State.BrowserBinding, browserBinding))
                 return Task.FromResult<FlowState?>(null);
 
-            entries.Remove(state);
+            RemoveEntry(state, entry);
             return Task.FromResult<FlowState?>(entry.State);
         }
     }
@@ -102,7 +104,10 @@ public sealed class InMemoryFlowStateStore : IFlowStateStore, IDisposable
         ArgumentException.ThrowIfNullOrEmpty(state);
 
         lock (gate)
-            entries.Remove(state);
+        {
+            if (entries.TryGetValue(state, out var entry))
+                RemoveEntry(state, entry);
+        }
 
         return Task.CompletedTask;
     }
@@ -113,19 +118,59 @@ public sealed class InMemoryFlowStateStore : IFlowStateStore, IDisposable
     private void Cleanup()
     {
         lock (gate)
-            CleanupExpired();
+            CleanupExpired(clock.GetUtcNow());
     }
 
-    private void CleanupExpired()
+    private void CleanupExpired(DateTimeOffset now)
     {
-        var now = clock.GetUtcNow();
-        foreach (var state in entries
-                     .Where(item => item.Value.ExpiresAt <= now)
-                     .Select(item => item.Key)
-                     .ToArray())
+        while (TryGetFirstExpiry(out var expiresAt, out var states))
         {
-            entries.Remove(state);
+            if (expiresAt > now)
+                return;
+
+            expiryIndex.Remove(expiresAt);
+            foreach (var state in states)
+                entries.Remove(state);
         }
+    }
+
+    private void AddToExpiryIndex(DateTimeOffset expiresAt, string state)
+    {
+        if (!expiryIndex.TryGetValue(expiresAt, out var states))
+        {
+            states = new HashSet<string>(StringComparer.Ordinal);
+            expiryIndex.Add(expiresAt, states);
+        }
+
+        states.Add(state);
+    }
+
+    private void RemoveEntry(string state, InMemoryFlowStateStoreEntry entry)
+    {
+        entries.Remove(state);
+        if (!expiryIndex.TryGetValue(entry.ExpiresAt, out var states))
+            return;
+
+        states.Remove(state);
+        if (states.Count == 0)
+            expiryIndex.Remove(entry.ExpiresAt);
+    }
+
+    private bool TryGetFirstExpiry(
+        out DateTimeOffset expiresAt,
+        out HashSet<string> states)
+    {
+        using var enumerator = expiryIndex.GetEnumerator();
+        if (!enumerator.MoveNext())
+        {
+            expiresAt = default;
+            states = null!;
+            return false;
+        }
+
+        expiresAt = enumerator.Current.Key;
+        states = enumerator.Current.Value;
+        return true;
     }
 
     private static bool FixedTimeEquals(string expected, string actual)

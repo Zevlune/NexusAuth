@@ -1,10 +1,10 @@
-using System.Collections.Concurrent;
-using Demo.Bff.Models;
 using Demo.Bff.Options;
 using Demo.Bff.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.IdentityModel.Tokens;
+using NexusAuth.Extension;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -46,6 +46,10 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
         options.TokenValidationParameters.ValidIssuer = issuer;
         options.TokenValidationParameters.ValidateAudience = true;
         options.TokenValidationParameters.ValidAudience = audience;
+        options.TokenValidationParameters.ValidateIssuerSigningKey = true;
+        options.TokenValidationParameters.RequireSignedTokens = true;
+        options.TokenValidationParameters.RequireExpirationTime = true;
+        options.TokenValidationParameters.ValidAlgorithms = [SecurityAlgorithms.RsaSha256];
         options.TokenValidationParameters.ValidateLifetime = true;
         options.TokenValidationParameters.ClockSkew = TimeSpan.FromSeconds(30);
     });
@@ -79,7 +83,9 @@ builder.Services.AddAuthorization(options =>
 });
 builder.Services.AddHttpClient();
 builder.Services.AddControllers();
-builder.Services.AddSingleton<ConcurrentDictionary<string, OidcFlowState>>();
+builder.Services
+    .AddOpenIdConnectFlowState()
+    .UseConfiguration(builder.Configuration.GetSection("FlowState"));
 builder.Services.AddScoped<OidcBffService>();
 builder.Services.AddScoped<OidcSessionCookieEvents>();
 
@@ -90,3 +96,5 @@ app.UseAuthorization();
 app.MapControllers();
 
 app.Run();
+
+public partial class Program;

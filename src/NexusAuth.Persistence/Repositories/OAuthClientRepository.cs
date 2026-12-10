@@ -164,6 +164,7 @@ public class OAuthClientRepository : EfCoreAggregateRootRepository<OAuthClient, 
         var items = await query
             .Include(c => c.ClientSecrets)
             .OrderByDescending(c => c.CreatedAt)
+            .ThenBy(c => c.Id)
             .Skip((int)Math.Clamp(((long)page - 1) * pageSize, 0, int.MaxValue))
             .Take(pageSize)
             .ToListAsync(ct);

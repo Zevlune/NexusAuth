@@ -40,9 +40,9 @@ public sealed class RedisFlowStateOptions
         return GetConfigurationValidationError(configurationRequired);
     }
 
-    internal string RecordsKey => $"{{{KeyPrefix}}}:records";
+    internal string RecordsKey => $"{{{KeyPrefix}}}:v2:records";
 
-    internal string ExpiriesKey => $"{{{KeyPrefix}}}:expiries";
+    internal string ExpiriesKey => $"{{{KeyPrefix}}}:v2:expiries";
 
     private string? GetConfigurationValidationError(bool configurationRequired)
     {

@@ -197,8 +197,35 @@ public sealed class ConsentPageTests : IClassFixture<SyntheticHostWebApplication
         Assert.Equal("access_denied", query["error"].ToString());
         Assert.Equal("The resource owner denied the request.", query["error_description"].ToString());
         Assert.Equal("state-123", query["state"].ToString());
-        Assert.Equal(InMemoryConsentStatus.Consumed, harness.Store.GetStatus(flow.Id));
+        Assert.Equal("http://localhost:5100", query["iss"].ToString());
+        Assert.Equal(InMemoryConsentStatus.Denied, harness.Store.GetStatus(flow.Id));
+        Assert.Equal(0, harness.Store.ApproveCalls);
+        Assert.Equal(1, harness.Store.DenyCalls);
         Assert.Empty(harness.AuthorizationService.GeneratedCodes);
+    }
+
+    [Fact]
+    public async Task Denial_form_post_preserves_redirect_state_and_issuer()
+    {
+        using var client = harness.CreateClient();
+        var flow = await StartConsentFlowAsync(
+            client,
+            responseMode: OAuthResponseModes.FormPost);
+        var form = FindForm(flow.Page, "Deny");
+
+        using var response = await client.PostAsync(form.Action, new FormUrlEncodedContent(form.Fields));
+        var content = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("text/html", response.Content.Headers.ContentType?.MediaType);
+        Assert.Contains($"method=\"post\" action=\"{RedirectUri}\"", content);
+        Assert.Contains("name=\"error\" value=\"access_denied\"", content);
+        Assert.Contains("name=\"state\" value=\"state-123\"", content);
+        Assert.Contains("name=\"iss\" value=\"http://localhost:5100\"", content);
+        Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
+        Assert.Equal(InMemoryConsentStatus.Denied, harness.Store.GetStatus(flow.Id));
+        Assert.Equal(0, harness.Store.ApproveCalls);
+        Assert.Equal(1, harness.Store.DenyCalls);
     }
 
     [Fact]
@@ -320,9 +347,11 @@ public sealed class ConsentPageTests : IClassFixture<SyntheticHostWebApplication
         HttpClient client,
         string scope = DefaultScope,
         string? prompt = OidcPromptValues.Consent,
-        string claims = "{}")
+        string claims = "{}",
+        string responseMode = OAuthResponseModes.Query)
     {
-        using var authorizeResponse = await client.GetAsync(AuthorizeUrl(scope, prompt, claims));
+        using var authorizeResponse = await client.GetAsync(
+            AuthorizeUrl(scope, prompt, claims, responseMode));
         Assert.Equal(HttpStatusCode.Redirect, authorizeResponse.StatusCode);
         var consentLocation = Assert.IsType<Uri>(authorizeResponse.Headers.Location);
         Assert.Equal("/consent", GetLocalPath(consentLocation));
@@ -341,7 +370,8 @@ public sealed class ConsentPageTests : IClassFixture<SyntheticHostWebApplication
     private static string AuthorizeUrl(
         string scope = DefaultScope,
         string? prompt = OidcPromptValues.Consent,
-        string claims = "{}")
+        string claims = "{}",
+        string responseMode = OAuthResponseModes.Query)
     {
         var query = new Dictionary<string, string?>
         {
@@ -352,7 +382,7 @@ public sealed class ConsentPageTests : IClassFixture<SyntheticHostWebApplication
             ["state"] = "state-123",
             ["nonce"] = "nonce-1",
             ["claims"] = claims,
-            ["response_mode"] = OAuthResponseModes.Query,
+            ["response_mode"] = responseMode,
             ["code_challenge"] = PkceChallenge,
             ["code_challenge_method"] = PkceMethods.S256,
         };

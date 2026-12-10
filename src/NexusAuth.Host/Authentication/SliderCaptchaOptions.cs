@@ -10,6 +10,8 @@ public sealed class SliderCaptchaOptions
 
     public int ChallengeLifetimeSeconds { get; set; } = 120;
 
+    public int ConsumedChallengeCacheCapacity { get; set; } = 100_000;
+
     public int TolerancePixels { get; set; } = 5;
 
     public int TrackWidthPixels { get; set; } = 300;

@@ -289,6 +289,7 @@ public sealed class TokenEndpointHardeningTests : IClassFixture<TokenEndpointHar
             method.Name == nameof(IUserService.FindByIdAsync) && (Guid)args![0]! == user.Id ? user : null);
         var services = new ServiceCollection();
         services.AddOptions();
+        services.AddLogging();
         services.Configure<JwtOptions>(options => options.Issuer = Issuer + "/");
         services.AddSingleton(clientService);
         services.AddSingleton(tokenService ?? HardeningProxy.Create<ITokenService>((_, _) => null));

@@ -33,7 +33,11 @@ public interface IWebAuthnService : IScopedDependency
 
     Task<WebAuthnCredential?> FindCredentialAsync(byte[] credentialId, CancellationToken ct = default);
 
-    Task RegisterCredentialAsync(WebAuthnCredentialRegistration registration, CancellationToken ct = default);
+    Task<bool> RegisterCredentialAsync(
+        WebAuthnCredentialRegistration registration,
+        DateTimeOffset? expectedTokenInvalidBefore,
+        DateTimeOffset authorizationExpiresAt,
+        CancellationToken ct = default);
 
     Task CompleteAuthenticationAsync(
         WebAuthnChallenge challenge,

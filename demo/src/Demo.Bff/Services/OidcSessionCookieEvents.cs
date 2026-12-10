@@ -1,6 +1,8 @@
 using Demo.Bff.Models;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.IdentityModel.Tokens;
+using System.Text.Json;
 
 namespace Demo.Bff.Services;
 
@@ -32,10 +34,14 @@ public sealed class OidcSessionCookieEvents : CookieAuthenticationEvents
         {
             result = await _oidcBffService.EnsureActiveSessionAsync(context.Principal, context.HttpContext.RequestAborted);
         }
-        catch (HttpRequestException ex)
+        catch (Exception ex) when (
+            ex is HttpRequestException
+                or SecurityTokenException
+                or ArgumentException
+                or JsonException)
         {
-            // NexusAuth 不可用导致续签失败时按未登录处理（401），而不是让整个请求 500。
-            _logger.LogWarning(ex, "Session renewal failed because the identity provider is unreachable.");
+            // Provider/network/identity failures invalidate the local session instead of returning 500.
+            _logger.LogWarning(ex, "Session renewal failed; the local session is rejected.");
             context.RejectPrincipal();
             return;
         }

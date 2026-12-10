@@ -91,6 +91,15 @@ public sealed class ConsentRequest : EntityWithIdentity<Guid>
         ApprovedAt = now;
     }
 
+    public void Deny(DateTimeOffset now)
+    {
+        now = now.ToUniversalTime();
+        if (Status != ConsentRequestStatus.Pending || ExpiresAt <= now)
+            throw new InvalidOperationException("Only an unexpired pending consent request can be denied.");
+
+        Status = ConsentRequestStatus.Denied;
+    }
+
     public void Consume(DateTimeOffset now)
     {
         now = now.ToUniversalTime();

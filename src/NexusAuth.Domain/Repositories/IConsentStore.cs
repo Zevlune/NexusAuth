@@ -10,6 +10,8 @@ public interface IConsentStore : IScopedDependency
 
     Task<bool> ApproveRequestAsync(string id, Guid userId, bool remember, CancellationToken ct);
 
+    Task<bool> DenyRequestAsync(string id, Guid userId, CancellationToken ct);
+
     Task<ConsentRequestState?> ConsumeApprovedRequestAsync(string id, Guid userId, CancellationToken ct);
 
     Task<bool> HasGrantAsync(

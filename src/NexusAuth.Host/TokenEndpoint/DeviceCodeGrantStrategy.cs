@@ -1,5 +1,6 @@
 using NexusAuth.Application.Services.Tokens;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using NexusAuth.Shared.DependencyInjection;
 using NexusAuth.Shared.OAuth;
@@ -15,7 +16,8 @@ public class DeviceCodeGrantStrategy(
     IClientService clientService,
     ISecurityPolicyService securityPolicyService,
     IOptions<JwtOptions> jwtOptions,
-    IGrantExchangeTransaction exchange)
+    IGrantExchangeTransaction exchange,
+    ILogger<DeviceCodeGrantStrategy> logger)
     : ITokenGrantStrategy
 {
     public async Task<IActionResult> ExecuteAsync(TokenGrantContext context, CancellationToken ct)
@@ -65,19 +67,30 @@ public class DeviceCodeGrantStrategy(
             TokenIssueResult accessTokenResult;
             string? refreshToken;
             string? idToken = null;
+            var issuanceStage = "access_token";
             try
             {
                 accessTokenResult = await tokenService.IssueAccessTokenWithMetadataAsync(result.ClientId!, result.Scope!, null, result.UserId, null, transactionCt);
+                issuanceStage = "refresh_token";
                 refreshToken = ShouldIssueRefreshToken(result.Scope!)
                     ? await tokenService.IssueRefreshTokenAsync(result.ClientId!, result.UserId, result.Scope!, transactionCt)
                     : null;
                 var includeIdToken = result.Scope!.Split(' ', StringSplitOptions.RemoveEmptyEntries)
                     .Contains(OidcScopes.OpenId, StringComparer.Ordinal);
                 if (includeIdToken)
+                {
+                    issuanceStage = "id_token";
                     idToken = await tokenService.IssueIdTokenAsync(result.ClientId!, result.UserId, null, accessTokenResult.AccessToken, ct: transactionCt);
+                }
             }
             catch (TokenIssuanceException)
             {
+                logger.LogWarning(
+                    "Token issuance failed. GrantType={GrantType} ClientId={ClientId} UserId={UserId} Stage={Stage}",
+                    OAuthGrantTypes.DeviceCode,
+                    result.ClientId ?? clientAuthentication.Client.ClientId,
+                    result.UserId,
+                    issuanceStage);
                 return (TokenIssuanceFailed(), false);
             }
 

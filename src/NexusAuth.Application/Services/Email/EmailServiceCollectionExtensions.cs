@@ -10,7 +10,6 @@ public static class EmailServiceCollectionExtensions
     public static IServiceCollection AddNexusAuthEmail(this IServiceCollection services, IConfiguration configuration)
     {
         services.AddNexusAuthSmtp(configuration);
-        services.AddMemoryCache();
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<EmailSendRateLimiter>();
         return services;

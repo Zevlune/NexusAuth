@@ -594,6 +594,8 @@ dotnet test tests/NexusAuth.Host.IntegrationTests/NexusAuth.Host.IntegrationTest
 - 创建时选用途（`application` 或 `service_resource`）和过期时间，对应 scope 分别为 `application:read`、`service_resource:read`，由后端自动绑定；用途创建后不可修改。凭证明文只在创建时返回一次，服务端只存哈希。
 - 更新可改名称、过期时间和启用状态；撤销调用 `POST /api/open-api-credentials/{id}/revoke`。
 - 对应的 Host 端：`application` 凭证可调用 `GET /openapi/v1/applications`，`service_resource` 凭证可调用 `GET /openapi/v1/service-resources`。
+- 读取目录时，若同时省略 `page` 和 `pageSize`，Host 继续返回完整 JSON 数组且不返回分页头；这是旧版完整目录语义，不会截断到固定条数，现有调用可保持原样。
+- 需要限制单次响应大小时，传入 `page` 或 `pageSize` 任一参数即可启用分页。省略的页码默认为 1，省略的页大小默认为 100；`pageSize` 最大为 100，非正值归一化为 1。分页响应使用 `X-Total-Count`、`X-Page`、`X-Page-Size`、`X-Total-Pages`，客户端应保留 `keyword` 和 Bearer 凭证并遍历到 `X-Total-Pages`（或遇到空页）。完整示例与迁移代码见 [Host 使用手册的只读 Open API 章节](NexusAuth.Host使用手册.md#8-只读-open-api)。
 
 ### 9.8 仪表盘
 

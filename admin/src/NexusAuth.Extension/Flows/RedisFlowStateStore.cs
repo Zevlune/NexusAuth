@@ -1,5 +1,4 @@
-using System.Security.Cryptography;
-using System.Text;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Options;
 using StackExchange.Redis;
 
@@ -22,6 +21,21 @@ public sealed class RedisFlowStateStore : IFlowStateStore
                 + math.floor(tonumber(server_time[2]) / 1000)
         end
 
+        local function refresh_key_ttl(records_key, expiries_key, now_ms)
+            local latest = redis.call('ZRANGE', expiries_key, -1, -1, 'WITHSCORES')
+            if #latest == 0 then
+                redis.call('DEL', records_key, expiries_key)
+                return
+            end
+
+            local remaining_ms = tonumber(latest[2]) - now_ms
+            if remaining_ms < 1 then
+                remaining_ms = 1
+            end
+            redis.call('PEXPIRE', records_key, remaining_ms)
+            redis.call('PEXPIRE', expiries_key, remaining_ms)
+        end
+
         local function remove_expired(records_key, expiries_key, now_ms)
             local expired = redis.call('ZRANGEBYSCORE', expiries_key, '-inf', now_ms)
             if #expired > 0 then
@@ -36,24 +50,7 @@ public sealed class RedisFlowStateStore : IFlowStateStore
                 redis.call('ZREMRANGEBYSCORE', expiries_key, '-inf', now_ms)
             end
 
-            if redis.call('ZCARD', expiries_key) == 0 then
-                redis.call('DEL', records_key, expiries_key)
-            end
-        end
-
-        local function refresh_key_ttl(records_key, expiries_key, now_ms)
-            local latest = redis.call('ZRANGE', expiries_key, -1, -1, 'WITHSCORES')
-            if #latest == 0 then
-                redis.call('DEL', records_key, expiries_key)
-                return
-            end
-
-            local remaining_ms = tonumber(latest[2]) - now_ms
-            if remaining_ms < 1 then
-                remaining_ms = 1
-            end
-            redis.call('PEXPIRE', records_key, remaining_ms)
-            redis.call('PEXPIRE', expiries_key, remaining_ms)
+            refresh_key_ttl(records_key, expiries_key, now_ms)
         end
         """;
 
@@ -73,7 +70,7 @@ public sealed class RedisFlowStateStore : IFlowStateStore
             redis.call('ZREM', KEYS[2], ARGV[1])
         end
 
-        if redis.call('ZCARD', KEYS[2]) >= tonumber(ARGV[4]) then
+        if redis.call('HLEN', KEYS[1]) >= tonumber(ARGV[4]) then
             refresh_key_ttl(KEYS[1], KEYS[2], now_ms)
             return 2
         end
@@ -89,9 +86,16 @@ public sealed class RedisFlowStateStore : IFlowStateStore
         local now_ms = current_time_ms()
         remove_expired(KEYS[1], KEYS[2], now_ms)
 
-        local binding_hash = redis.call('HGET', KEYS[1], ARGV[1])
-        if not binding_hash or binding_hash ~= ARGV[2] then
-            return 0
+        local record = redis.call('HGET', KEYS[1], ARGV[1])
+        if not record then
+            redis.call('ZREM', KEYS[2], ARGV[1])
+            refresh_key_ttl(KEYS[1], KEYS[2], now_ms)
+            return { 0, '' }
+        end
+
+        local binding_hash = string.match(record, '^v2|([^|]+)|') or record
+        if binding_hash ~= ARGV[2] then
+            return { 0, '' }
         end
 
         local indexed_expiry = redis.call('ZSCORE', KEYS[2], ARGV[1])
@@ -99,13 +103,13 @@ public sealed class RedisFlowStateStore : IFlowStateStore
             redis.call('HDEL', KEYS[1], ARGV[1])
             redis.call('ZREM', KEYS[2], ARGV[1])
             refresh_key_ttl(KEYS[1], KEYS[2], now_ms)
-            return 0
+            return { 0, '' }
         end
 
         redis.call('HDEL', KEYS[1], ARGV[1])
         redis.call('ZREM', KEYS[2], ARGV[1])
         refresh_key_ttl(KEYS[1], KEYS[2], now_ms)
-        return 1
+        return { 1, record }
         """;
 
     private const string RemoveScript = LuaPrelude + """
@@ -120,6 +124,7 @@ public sealed class RedisFlowStateStore : IFlowStateStore
         """;
 
     private readonly IDatabase database;
+    private readonly RedisFlowStateRecordProtector recordProtector;
     private readonly RedisKey recordsKey;
     private readonly RedisKey expiriesKey;
     private readonly long lifetimeMilliseconds;
@@ -128,10 +133,12 @@ public sealed class RedisFlowStateStore : IFlowStateStore
     /// <summary>Creates a scoped store over the registered Redis connection.</summary>
     public RedisFlowStateStore(
         IConnectionMultiplexer connection,
+        IDataProtectionProvider dataProtectionProvider,
         IOptions<RedisFlowStateOptions> redisOptions,
         IOptions<OpenIdConnectFlowStateOptions> flowOptions)
     {
         ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(dataProtectionProvider);
         ArgumentNullException.ThrowIfNull(redisOptions);
         ArgumentNullException.ThrowIfNull(flowOptions);
 
@@ -155,6 +162,7 @@ public sealed class RedisFlowStateStore : IFlowStateStore
         }
 
         database = connection.GetDatabase(redisSettings.Database);
+        recordProtector = new RedisFlowStateRecordProtector(dataProtectionProvider);
         recordsKey = redisSettings.RecordsKey;
         expiriesKey = redisSettings.ExpiriesKey;
         capacity = flowSettings.Capacity;
@@ -174,9 +182,15 @@ public sealed class RedisFlowStateStore : IFlowStateStore
         ArgumentNullException.ThrowIfNull(flowState);
         ArgumentException.ThrowIfNullOrEmpty(flowState.BrowserBinding);
 
+        var record = recordProtector.Protect(flowState);
         var result = await EvaluateAsync(
             AddScript,
-            [state, HashBinding(flowState.BrowserBinding), lifetimeMilliseconds, capacity],
+            [
+                state,
+                record,
+                lifetimeMilliseconds,
+                capacity,
+            ],
             ct).ConfigureAwait(false);
 
         switch ((long)result)
@@ -205,9 +219,15 @@ public sealed class RedisFlowStateStore : IFlowStateStore
 
         var result = await EvaluateAsync(
             TryTakeScript,
-            [state, HashBinding(browserBinding)],
+            [state, RedisFlowStateRecordProtector.HashBinding(browserBinding)],
             ct).ConfigureAwait(false);
-        return (long)result == 1 ? new FlowState(browserBinding) : null;
+        var response = (RedisResult[]?)result;
+        if (response is null || response.Length < 2 || (long)response[0] != 1)
+            return null;
+
+        return recordProtector.UnprotectOrBindingOnly(
+            (string?)response[1] ?? string.Empty,
+            browserBinding);
     }
 
     /// <inheritdoc />
@@ -226,8 +246,4 @@ public sealed class RedisFlowStateStore : IFlowStateStore
         database
             .ScriptEvaluateAsync(script, [recordsKey, expiriesKey], values)
             .WaitAsync(ct);
-
-    private static string HashBinding(string browserBinding) =>
-        Convert.ToHexString(
-            SHA256.HashData(Encoding.UTF8.GetBytes(browserBinding)));
 }

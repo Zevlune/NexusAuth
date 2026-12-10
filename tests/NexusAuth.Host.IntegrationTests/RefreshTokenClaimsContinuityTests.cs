@@ -2,6 +2,7 @@ using System.IdentityModel.Tokens.Jwt;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using NexusAuth.Application.Clients;
 using NexusAuth.Application.Services.Authorization;
@@ -70,7 +71,8 @@ public sealed class RefreshTokenClaimsContinuityTests
                 AccessTokenLifetimeMinutes = 60,
             }),
             new TestGrantExchangeTransaction(HardeningProxy.Create<IUserService>((method, _) =>
-                method.Name == nameof(IUserService.FindByIdAsync) ? user : null)));
+                method.Name == nameof(IUserService.FindByIdAsync) ? user : null)),
+            NullLogger<AuthorizationCodeGrantStrategy>.Instance);
         var context = new TokenGrantContext(
             new DefaultHttpContext(),
             new TokenRequest(

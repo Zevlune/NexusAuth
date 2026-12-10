@@ -23,14 +23,33 @@ CREATE TABLE IF NOT EXISTS nexusauth.consent_requests (
     CONSTRAINT ck_consent_requests_expiry_after_creation
         CHECK (expires_at > created_at),
     CONSTRAINT ck_consent_requests_status
-        CHECK (status IN ('Pending', 'Approved', 'Consumed')),
+        CHECK (status IN ('Pending', 'Approved', 'Denied', 'Consumed')),
     CONSTRAINT ck_consent_requests_state_timestamps
         CHECK (
             (status = 'Pending' AND approved_at IS NULL AND consumed_at IS NULL)
             OR (status = 'Approved' AND approved_at IS NOT NULL AND consumed_at IS NULL)
+            OR (status = 'Denied' AND approved_at IS NULL AND consumed_at IS NULL)
             OR (status = 'Consumed' AND approved_at IS NOT NULL AND consumed_at IS NOT NULL)
         )
 );
+
+-- Existing consent stores need the Denied terminal state as well. Replacing
+-- both constraints keeps this upgrade file idempotent.
+ALTER TABLE nexusauth.consent_requests
+    DROP CONSTRAINT IF EXISTS ck_consent_requests_status;
+ALTER TABLE nexusauth.consent_requests
+    ADD CONSTRAINT ck_consent_requests_status
+        CHECK (status IN ('Pending', 'Approved', 'Denied', 'Consumed'));
+ALTER TABLE nexusauth.consent_requests
+    DROP CONSTRAINT IF EXISTS ck_consent_requests_state_timestamps;
+ALTER TABLE nexusauth.consent_requests
+    ADD CONSTRAINT ck_consent_requests_state_timestamps
+        CHECK (
+            (status = 'Pending' AND approved_at IS NULL AND consumed_at IS NULL)
+            OR (status = 'Approved' AND approved_at IS NOT NULL AND consumed_at IS NULL)
+            OR (status = 'Denied' AND approved_at IS NULL AND consumed_at IS NULL)
+            OR (status = 'Consumed' AND approved_at IS NOT NULL AND consumed_at IS NOT NULL)
+        );
 
 CREATE UNIQUE INDEX IF NOT EXISTS ix_consent_requests_request_id_hash
     ON nexusauth.consent_requests (request_id_hash);

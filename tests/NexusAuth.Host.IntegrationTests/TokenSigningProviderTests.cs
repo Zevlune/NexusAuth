@@ -183,6 +183,32 @@ public sealed class TokenSigningProviderTests
     }
 
     [Fact]
+    public void Retained_key_validates_rs256_but_rejects_rs512_signed_with_the_same_key()
+    {
+        using var source = new TestTokenSigningKeySource();
+        using var provider = CreateProvider(source, includePreviousKey: true);
+        var validationParameters = provider.CreateTokenValidationParameters(
+            "https://issuer.example",
+            validateLifetime: false);
+        var handler = new JwtSecurityTokenHandler();
+
+        Assert.True(validationParameters.RequireSignedTokens);
+        Assert.Equal([SecurityAlgorithms.RsaSha256], validationParameters.ValidAlgorithms);
+
+        var rs256Token = CreateToken(source.GetSigningCredentials("previous", SecurityAlgorithms.RsaSha256));
+        var rs256Jwt = handler.ReadJwtToken(rs256Token);
+        Assert.Equal(SecurityAlgorithms.RsaSha256, rs256Jwt.Header.Alg);
+        Assert.NotNull(handler.ValidateToken(rs256Token, validationParameters, out _));
+
+        var rs512Token = CreateToken(source.GetSigningCredentials("previous", SecurityAlgorithms.RsaSha512));
+        var rs512Jwt = handler.ReadJwtToken(rs512Token);
+        Assert.Equal(rs256Jwt.Header.Kid, rs512Jwt.Header.Kid);
+        Assert.Equal(SecurityAlgorithms.RsaSha512, rs512Jwt.Header.Alg);
+        Assert.ThrowsAny<SecurityTokenException>(() =>
+            handler.ValidateToken(rs512Token, validationParameters, out _));
+    }
+
+    [Fact]
     public void Configuration_requires_exactly_one_active_key()
     {
         using var source = new TestTokenSigningKeySource();
@@ -301,10 +327,12 @@ public sealed class TokenSigningProviderTests
                 context.Options.IsActive ? new SigningCredentials(key, SecurityAlgorithms.RsaSha256) : null);
         }
 
-        public SigningCredentials GetSigningCredentials(string keyId)
+        public SigningCredentials GetSigningCredentials(
+            string keyId,
+            string algorithm = SecurityAlgorithms.RsaSha256)
         {
             var key = new RsaSecurityKey(_keys[keyId]) { KeyId = keyId };
-            return new SigningCredentials(key, SecurityAlgorithms.RsaSha256);
+            return new SigningCredentials(key, algorithm);
         }
 
         public void Dispose()

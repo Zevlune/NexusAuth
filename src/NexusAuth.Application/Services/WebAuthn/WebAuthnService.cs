@@ -61,8 +61,10 @@ public sealed class WebAuthnService(
         CancellationToken ct = default) =>
         credentialRepository.FindByCredentialIdAsync(credentialId, ct);
 
-    public async Task RegisterCredentialAsync(
+    public async Task<bool> RegisterCredentialAsync(
         WebAuthnCredentialRegistration registration,
+        DateTimeOffset? expectedTokenInvalidBefore,
+        DateTimeOffset authorizationExpiresAt,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(registration);
@@ -81,8 +83,21 @@ public sealed class WebAuthnService(
             registration.IsBackedUp,
             registration.DisplayName);
 
-        await credentialRepository.AddAsync(credential, ct);
+        if (!await credentialRepository.TryAddIfUserSecurityEpochAsync(
+                credential,
+                expectedTokenInvalidBefore,
+                authorizationExpiresAt,
+                ct))
+        {
+            logger.LogWarning(
+                "Passkey registration rejected because the account or security epoch changed. UserId={UserId} CredentialId={CredentialId}",
+                registration.UserId,
+                credential.Id);
+            return false;
+        }
+
         logger.LogInformation("Passkey registered. UserId={UserId} CredentialId={CredentialId}", registration.UserId, credential.Id);
+        return true;
     }
 
     public async Task CompleteAuthenticationAsync(

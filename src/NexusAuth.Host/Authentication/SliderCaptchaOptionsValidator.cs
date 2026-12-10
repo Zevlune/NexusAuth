@@ -12,6 +12,9 @@ public class SliderCaptchaOptionsValidator : IValidateOptions<SliderCaptchaOptio
         if (options.ChallengeLifetimeSeconds is < 1 or > 3600)
             errors.Add("SliderCaptcha:ChallengeLifetimeSeconds must be between 1 and 3600.");
 
+        if (options.ConsumedChallengeCacheCapacity is < 1 or > 1_000_000)
+            errors.Add("SliderCaptcha:ConsumedChallengeCacheCapacity must be between 1 and 1000000.");
+
         if (options.TrackWidthPixels is < 1 or > 2000)
             errors.Add("SliderCaptcha:TrackWidthPixels must be between 1 and 2000.");
 

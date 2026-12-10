@@ -164,9 +164,18 @@ public sealed class RegisterModel(
             if (!webAuthn.Enabled)
                 return GetPostRegistrationRedirect();
 
+            if (!user.IsActive)
+                throw new InvalidOperationException("The registered account is not active.");
+
+            var issuedAt = DateTimeOffset.UtcNow;
+            var expiresAt = issuedAt.AddMinutes(15);
             var enrollmentToken = enrollmentStateProtector.Protect(
-                new WebAuthnEnrollmentState(userId, ReturnUrl),
-                TimeSpan.FromMinutes(15));
+                new WebAuthnEnrollmentState(
+                    user.Id,
+                    user.TokenInvalidBefore,
+                    expiresAt,
+                    ReturnUrl),
+                expiresAt - issuedAt);
             return RedirectToPage("/Account/PasskeyEnrollment", new { token = enrollmentToken });
         }
         catch (InvalidOperationException exception)

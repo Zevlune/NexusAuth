@@ -464,6 +464,7 @@ Host 不提供客户端、API 资源或 SCIM/Open API 凭证管理端点。业�
 | --- | --- | --- |
 | `Enabled` | `false` | 开启后用于登录、注册和找回密码等操作 |
 | `ChallengeLifetimeSeconds` | `120` | `1–3600` 秒 |
+| `ConsumedChallengeCacheCapacity` | `100000` | 已消费 challenge 的进程内记录上限，范围 `1–1000000`；达到上限时拒绝新验证且不淘汰未过期记录 |
 | `TolerancePixels` | `5` | 大于等于 `0` 且小于 `TrackWidthPixels` |
 | `TrackWidthPixels` | `300` | `1–2000` 像素 |
 
