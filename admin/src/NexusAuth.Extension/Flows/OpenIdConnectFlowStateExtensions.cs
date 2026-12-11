@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
@@ -13,6 +14,7 @@ public static class OpenIdConnectFlowStateExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
 
+        services.AddDataProtection();
         services.AddOptions<OpenIdConnectFlowStateOptions>().ValidateOnStart();
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<

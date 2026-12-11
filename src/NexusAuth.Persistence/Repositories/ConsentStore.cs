@@ -38,7 +38,8 @@ public sealed class ConsentStore(IUnitOfWork unitOfWork) : IConsentStore
             .AsNoTracking()
             .Where(request => request.RequestIdHash == requestIdHash
                 && request.UserId == userId
-                && request.Status != ConsentRequestStatus.Consumed
+                && (request.Status == ConsentRequestStatus.Pending
+                    || request.Status == ConsentRequestStatus.Approved)
                 && request.ExpiresAt > now)
             .Select(request => new ConsentRequestState(request.Query, request.Remember))
             .SingleOrDefaultAsync(ct);
@@ -66,6 +67,31 @@ public sealed class ConsentStore(IUnitOfWork unitOfWork) : IConsentStore
                     .SetProperty(request => request.Status, ConsentRequestStatus.Approved)
                     .SetProperty(request => request.Remember, remember)
                     .SetProperty(request => request.ApprovedAt, now),
+                ct);
+
+        return affected == 1;
+    }
+
+    public async Task<bool> DenyRequestAsync(
+        string id,
+        Guid userId,
+        CancellationToken ct)
+    {
+        if (userId == Guid.Empty)
+            throw new ArgumentException("A user id is required.", nameof(userId));
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+
+        var requestIdHash = ConsentRequest.HashRequestId(id);
+        var now = DateTimeOffset.UtcNow;
+        var affected = await dbContext.Set<ConsentRequest>()
+            .Where(request => request.RequestIdHash == requestIdHash
+                && request.UserId == userId
+                && request.Status == ConsentRequestStatus.Pending
+                && request.ExpiresAt > now)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(
+                    request => request.Status,
+                    ConsentRequestStatus.Denied),
                 ct);
 
         return affected == 1;

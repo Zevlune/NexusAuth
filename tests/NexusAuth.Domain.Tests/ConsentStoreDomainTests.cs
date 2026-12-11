@@ -26,6 +26,20 @@ public sealed class ConsentStoreDomainTests
     }
 
     [Fact]
+    public void Pending_request_can_be_denied_only_once()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var request = ConsentRequest.Create(Guid.NewGuid(), "client_id=client", now).Entity;
+
+        request.Deny(now.AddSeconds(1));
+
+        Assert.Equal(ConsentRequestStatus.Denied, request.Status);
+        Assert.Null(request.ApprovedAt);
+        Assert.Throws<InvalidOperationException>(() => request.Deny(now.AddSeconds(2)));
+        Assert.Throws<InvalidOperationException>(() => request.Approve(false, now.AddSeconds(2)));
+    }
+
+    [Fact]
     public void Scope_normalization_is_order_independent_and_case_sensitive()
     {
         Assert.Equal(

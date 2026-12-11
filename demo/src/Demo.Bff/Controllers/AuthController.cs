@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,6 +11,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
+using NexusAuth.Extension;
 using NexusAuth.Shared.OAuth;
 
 namespace Demo.Bff.Controllers;
@@ -20,25 +20,23 @@ namespace Demo.Bff.Controllers;
 [Authorize(AuthenticationSchemes = CookieAuthenticationDefaults.AuthenticationScheme)]
 public class AuthController : ControllerBase
 {
-    /// <summary>
-    /// 登录流程（state / nonce / code_verifier）的有效期，超时未回调的流程会被清理。
-    /// </summary>
-    private static readonly TimeSpan FlowLifetime = TimeSpan.FromMinutes(10);
-
-    private readonly ConcurrentDictionary<string, OidcFlowState> _flowStore;
+    private readonly IFlowStateStore _flowStore;
     private readonly OidcBffService _oidcBffService;
     private readonly BffSessionOptions _sessionOptions;
+    private readonly OpenIdConnectFlowStateOptions _flowStateOptions;
     private readonly ILogger<AuthController> _logger;
 
     public AuthController(
-        ConcurrentDictionary<string, OidcFlowState> flowStore,
+        IFlowStateStore flowStore,
         OidcBffService oidcBffService,
         IOptions<BffSessionOptions> sessionOptions,
+        IOptions<OpenIdConnectFlowStateOptions> flowStateOptions,
         ILogger<AuthController> logger)
     {
         _flowStore = flowStore;
         _oidcBffService = oidcBffService;
         _sessionOptions = sessionOptions.Value;
+        _flowStateOptions = flowStateOptions.Value;
         _logger = logger;
     }
 
@@ -58,19 +56,34 @@ public class AuthController : ControllerBase
     public async Task<IActionResult> Login(CancellationToken ct)
     {
         var discovery = await _oidcBffService.FetchDiscoveryAsync(ct);
-        var state = Guid.NewGuid().ToString("N");
-        var nonce = Guid.NewGuid().ToString("N");
+        var state = GenerateRandomValue();
+        var browserBinding = GenerateRandomValue();
         var pkce = _oidcBffService.GeneratePkce();
-        var now = DateTimeOffset.UtcNow;
-        var expiresAtUtc = now.Add(FlowLifetime);
+        var nonce = GenerateRandomValue();
 
-        RemoveExpiredFlows(now);
-        _flowStore[state] = new OidcFlowState(pkce.CodeVerifier, nonce, expiresAtUtc);
+        try
+        {
+            await _flowStore.AddAsync(
+                state,
+                new FlowState(
+                    HashBrowserBinding(browserBinding),
+                    pkce.CodeVerifier,
+                    nonce),
+                ct);
+        }
+        catch (FlowStateCapacityExceededException)
+        {
+            return StatusCode(
+                StatusCodes.Status429TooManyRequests,
+                new { error = "login_capacity_exceeded" });
+        }
 
-        // 将 state 绑定到发起登录的浏览器：回调时必须带回相同的 Cookie，
+        var expiresAtUtc = DateTimeOffset.UtcNow.Add(_flowStateOptions.Lifetime);
+
+        // 将 state 绑定到发起登录的浏览器：回调时必须带回相同的绑定值，
         // 防止攻击者把自己账号的授权码/state 注入受害者浏览器完成登录（Login CSRF）。
         // SameSite=Lax 保证从 NexusAuth 顶级跳转回 /signin-oidc 时 Cookie 仍会发送。
-        Response.Cookies.Append(_sessionOptions.StateCookieName, state, CreateStateCookieOptions(expiresAtUtc));
+        Response.Cookies.Append(_sessionOptions.StateCookieName, browserBinding, CreateStateCookieOptions(expiresAtUtc));
 
         var authorizeUrl = discovery.AuthorizationEndpoint +
                            $"?response_type={OAuthResponseTypes.Code}" +
@@ -95,17 +108,24 @@ public class AuthController : ControllerBase
         var boundState = Request.Cookies[_sessionOptions.StateCookieName];
         Response.Cookies.Delete(_sessionOptions.StateCookieName, CreateStateCookieOptions(expiresAtUtc: null));
 
-        // 只有当回调 state 与本浏览器的绑定 Cookie 一致时才消费对应的登录流程。
-        OidcFlowState? flow = null;
-        var hasValidFlow = !string.IsNullOrWhiteSpace(state)
-            && IsStateBoundToBrowser(state, boundState)
-            && _flowStore.TryRemove(state, out flow)
-            && flow.ExpiresAtUtc > DateTimeOffset.UtcNow;
+        NexusAuth.Extension.FlowState? flow = null;
+        if (!string.IsNullOrWhiteSpace(state) && !string.IsNullOrWhiteSpace(boundState))
+        {
+            flow = await _flowStore.TryTakeAsync(
+                state,
+                HashBrowserBinding(boundState),
+                ct);
+        }
 
         if (!string.IsNullOrWhiteSpace(error))
             return Redirect($"{_oidcBffService.FrontendBaseUrl}/login?error={Uri.EscapeDataString(error)}");
 
-        if (string.IsNullOrWhiteSpace(code) || !hasValidFlow || flow is null)
+        if (string.IsNullOrWhiteSpace(code) || flow is null)
+            return Redirect($"{_oidcBffService.FrontendBaseUrl}/login?error=invalid_callback");
+
+        var codeVerifier = flow.CodeVerifier;
+        var nonce = flow.Nonce;
+        if (string.IsNullOrWhiteSpace(codeVerifier) || string.IsNullOrWhiteSpace(nonce))
             return Redirect($"{_oidcBffService.FrontendBaseUrl}/login?error=invalid_callback");
 
         var discovery = await _oidcBffService.FetchDiscoveryAsync(ct);
@@ -116,7 +136,7 @@ public class AuthController : ControllerBase
             ["grant_type"] = OAuthGrantTypes.AuthorizationCode,
             ["code"] = code,
             ["redirect_uri"] = _oidcBffService.RedirectUri,
-            ["code_verifier"] = flow.CodeVerifier,
+            ["code_verifier"] = codeVerifier,
         };
         await _oidcBffService.AppendClientAuthenticationFormFieldsAsync(tokenForm, discovery.TokenEndpoint, ct);
         var tokenRequest = new FormUrlEncodedContent(tokenForm);
@@ -137,22 +157,23 @@ public class AuthController : ControllerBase
             return Redirect($"{_oidcBffService.FrontendBaseUrl}/login?error=missing_tokens");
 
         ValidatedIdToken validatedIdToken;
+        DemoUserInfo userInfo;
         try
         {
-            validatedIdToken = await _oidcBffService.ValidateIdTokenAsync(discovery, idToken, flow.Nonce, ct);
+            validatedIdToken = await _oidcBffService.ValidateIdTokenAsync(discovery, idToken, nonce, ct);
+            userInfo = await _oidcBffService.FetchUserInfoAsync(discovery.UserInfoEndpoint, accessToken, ct);
+            OidcBffService.RequireMatchingSubject(validatedIdToken.Subject!, userInfo.Sub, "userinfo");
         }
         catch (Exception ex) when (ex is SecurityTokenException or ArgumentException)
         {
-            // 签名/issuer/aud/过期/nonce 校验失败或令牌格式错误：返回前端错误码，而不是 500。
-            _logger.LogWarning(ex, "OIDC id_token validation failed.");
+            // 签名/issuer/aud/算法/过期/nonce/sub 校验失败：返回前端错误码，而不是 500。
+            _logger.LogWarning(ex, "OIDC identity validation failed.");
             return Redirect($"{_oidcBffService.FrontendBaseUrl}/login?error=invalid_id_token");
         }
 
-        var userInfo = await _oidcBffService.FetchUserInfoAsync(discovery.UserInfoEndpoint, accessToken, ct);
-
         var claims = new List<Claim>
         {
-            new("sub", validatedIdToken.Subject ?? string.Empty),
+            new("sub", validatedIdToken.Subject),
             new("name", userInfo.Name ?? validatedIdToken.Name ?? validatedIdToken.PreferredUsername ?? validatedIdToken.Subject ?? "Unknown"),
             new("preferred_username", userInfo.PreferredUsername ?? validatedIdToken.PreferredUsername ?? string.Empty),
             new("session_payload", JsonSerializer.Serialize(new SessionPayload(accessToken, refreshToken, idToken, expiresIn, userInfo))),
@@ -235,25 +256,9 @@ public class AuthController : ControllerBase
         };
     }
 
-    private static bool IsStateBoundToBrowser(string state, string? boundState)
-    {
-        if (string.IsNullOrEmpty(boundState))
-            return false;
+    private static string GenerateRandomValue() =>
+        Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(32));
 
-        return CryptographicOperations.FixedTimeEquals(
-            Encoding.UTF8.GetBytes(state),
-            Encoding.UTF8.GetBytes(boundState));
-    }
-
-    /// <summary>
-    /// 清理超时未完成的登录流程，避免内存中的 state 无限增长。
-    /// </summary>
-    private void RemoveExpiredFlows(DateTimeOffset now)
-    {
-        foreach (var (state, flow) in _flowStore)
-        {
-            if (flow.ExpiresAtUtc <= now)
-                _flowStore.TryRemove(state, out _);
-        }
-    }
+    private static string HashBrowserBinding(string browserBinding) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(browserBinding)));
 }

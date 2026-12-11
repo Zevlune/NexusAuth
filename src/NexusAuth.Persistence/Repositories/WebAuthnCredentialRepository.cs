@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Luck.EntityFrameworkCore.DbContexts;
 using Luck.EntityFrameworkCore.Repositories;
 using Luck.Framework.UnitOfWorks;
@@ -18,6 +19,62 @@ public sealed class WebAuthnCredentialRepository(IUnitOfWork unitOfWork)
     {
         _dbContext.Add(credential);
         await _unitOfWork.CommitAsync(ct);
+    }
+
+    public async Task<bool> TryAddIfUserSecurityEpochAsync(
+        WebAuthnCredential credential,
+        DateTimeOffset? expectedTokenInvalidBefore,
+        DateTimeOffset authorizationExpiresAt,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(credential);
+
+        // Materialize the locked user row first. The server-clock deadline check
+        // in the outer query then runs after any conflicting row lock is released,
+        // so waiting for that lock cannot extend the enrollment authorization.
+        var affected = await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+            WITH authorized_user AS MATERIALIZED (
+                SELECT users.id
+                FROM nexusauth.users AS users
+                WHERE users.id = {credential.UserId}
+                  AND users.is_active
+                  AND users.token_invalid_before IS NOT DISTINCT FROM {expectedTokenInvalidBefore}
+                FOR SHARE
+            )
+            INSERT INTO nexusauth.webauthn_credentials (
+                id,
+                user_id,
+                credential_id,
+                public_key_cose,
+                signature_counter,
+                aaguid,
+                transports,
+                is_backup_eligible,
+                is_backed_up,
+                display_name,
+                created_at,
+                last_used_at,
+                disabled_at)
+            SELECT
+                {credential.Id},
+                users.id,
+                {credential.CredentialId},
+                {credential.PublicKeyCose},
+                {(long)credential.SignatureCounter},
+                {credential.Aaguid},
+                CAST({JsonSerializer.Serialize(credential.Transports)} AS jsonb),
+                {credential.IsBackupEligible},
+                {credential.IsBackedUp},
+                {credential.DisplayName},
+                {credential.CreatedAt},
+                {credential.LastUsedAt},
+                {credential.DisabledAt}
+            FROM authorized_user AS users
+            WHERE clock_timestamp() < {authorizationExpiresAt}
+            ON CONFLICT (credential_id) DO NOTHING;
+            """, ct);
+
+        return affected == 1;
     }
 
     public Task<WebAuthnCredential?> FindByCredentialIdAsync(byte[] credentialId, CancellationToken ct = default)

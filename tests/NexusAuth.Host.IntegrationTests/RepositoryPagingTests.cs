@@ -18,6 +18,7 @@ namespace NexusAuth.Host.IntegrationTests;
 public sealed class RepositoryPagingTests
 {
     public static TheoryData<string> Repositories => ["users", "api_resources", "oauth_clients", "login_audit_logs"];
+    public static TheoryData<string> DirectoryRepositories => ["api_resources", "oauth_clients"];
 
     [Theory]
     [MemberData(nameof(Repositories))]
@@ -44,6 +45,34 @@ public sealed class RepositoryPagingTests
         Assert.True(offset.Success, sql);
         Assert.Equal(int.MaxValue, Assert.IsType<int>(parameters[offset.Groups[1].Value]));
     }
+
+    [Theory]
+    [MemberData(nameof(DirectoryRepositories))]
+    public async Task Directory_page_queries_break_created_at_ties_by_id(string repository)
+    {
+        var capture = new PagedQueryCaptureInterceptor();
+        await using var context = new AuthDbContext(new DbContextOptionsBuilder<AuthDbContext>()
+            .UseNpgsql("Host=localhost;Database=metadata-only;Username=test;Password=test")
+            .AddInterceptors(new SuppressOpenInterceptor(), capture)
+            .Options);
+        var unitOfWork = new TestUnitOfWork(context);
+        Func<Task> query = repository switch
+        {
+            "api_resources" => () => new ApiResourceRepository(unitOfWork).GetPagedAsync(null, null, 1, 10),
+            _ => () => new OAuthClientRepository(unitOfWork).GetPagedAsync(null, null, 1, 10),
+        };
+
+        await Assert.ThrowsAnyAsync<Exception>(query);
+
+        var (sql, _) = Assert.Single(capture.PagedQueries);
+        var pattern = $@"ORDER\s+BY\s+{SqlIdentifier("created_at")}\s+DESC\s*,\s*{SqlIdentifier("id")}(?=\s|$)";
+        Assert.True(
+            Regex.IsMatch(sql, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
+            sql);
+    }
+
+    private static string SqlIdentifier(string column) =>
+        $@"(?:(?:""?[A-Za-z_][A-Za-z0-9_]*""?)\.)?""?{Regex.Escape(column)}""?";
 
     private sealed class TestUnitOfWork(AuthDbContext context) : IUnitOfWork
     {

@@ -5,6 +5,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../../../admin/src/NexusAuth.Extension/NexusAuth.Extension.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="../../../src/NexusAuth.Shared/OAuth/OAuthClientAssertionTypes.cs" Link="Shared/OAuthClientAssertionTypes.cs" />
     <Compile Include="../../../src/NexusAuth.Shared/OAuth/OAuthClientAuthenticationMethods.cs" Link="Shared/OAuthClientAuthenticationMethods.cs" />
     <Compile Include="../../../src/NexusAuth.Shared/OAuth/OAuthGrantTypes.cs" Link="Shared/OAuthGrantTypes.cs" />

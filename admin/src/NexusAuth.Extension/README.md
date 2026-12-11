@@ -33,12 +33,23 @@ app.MapNexusAuthEndpoints(); // /api/auth/config、login、logout、me
     "Audience": "my-app.api",
     "RedirectUri": "https://my-app.example.com/signin-oidc",
     "PostLogoutRedirectUri": "https://my-app.example.com/",
-    "Scope": "openid profile offline_access"
+    "Scope": "openid profile offline_access",
+    "Redis": {
+      "Configuration": "redis:6379,password=<secret>"
+    },
+    "FlowState": {
+      "Provider": "Redis",
+      "Redis": {
+        "KeyPrefix": "NexusAuth:oidc:flow:my-app"
+      }
+    }
   }
 }
 ```
 
 在 NexusAuth.Host（或 Workbench 应用管理）中登记同一个客户端：授权码 + refresh_token 授权、上述 RedirectUri 与 PostLogoutRedirectUri、`ClientSecretBasic` 认证，并关联 `Audience` 对应的 API 资源。`Audience` 会自动补入 Scope。
+
+使用共享 Redis 时，每个应用必须设置不同的 `Auth:FlowState:Redis:KeyPrefix`。同一应用的所有副本必须使用相同的前缀和 Redis 数据库，才能共享登录流程并统一执行容量限制；不同应用即使共享 Redis，也会因前缀不同而隔离。未设置前缀时仍使用兼容旧配置的默认值 `NexusAuth:oidc:flow`，多个应用直接沿用该默认值会共享流程命名空间和容量。Redis Cluster 下 SDK 会把前缀放进 hash tag，例如 `{NexusAuth:oidc:flow:my-app}:v2:records`，确保同一应用的两个键落在同一 slot；配置值本身不得包含 `{` 或 `}`。每个有效流程只占一个 records hash 字段和一个 expiries ZSET 成员，verifier 与 nonce 使用 Data Protection 加密后存放在 records 值中。所有副本必须共享同一 Data Protection 密钥环和 `ApplicationName`，否则回调解密失败并按 fail closed 消费流程；v2 命名空间不会读取旧副本的 v1 状态，升级时应先排空旧流程再协调切换副本。
 
 前端流程：
 
@@ -72,6 +83,7 @@ app.MapNexusAuthEndpoints(); // /api/auth/config、login、logout、me
 | `Frontend:BaseUri` | 空（取 `PostLogoutRedirectUri`） | 前端根地址 |
 | `Frontend:CallbackPath` / `LoginPath` | `/auth/callback` / `/login` | 登录成功与失败的前端路由 |
 | `FlowState:*` | `InMemory` | 见下文“集群部署” |
+| `FlowState:Redis:KeyPrefix` | `NexusAuth:oidc:flow` | 共享 Redis 时每个应用须设置不同的前缀；同应用副本须保持一致 |
 | `Redis:Configuration` / `KeyPrefix` | 空 / `NexusAuth` | SDK 共享的 Redis 连接 |
 | `TokenRefresh:Provider` | `InMemory` | 或 `Redis` |
 | `DataProtection:Provider` | `None` | 或 `Redis`、`FileSystem` |
@@ -84,22 +96,26 @@ app.MapNexusAuthEndpoints(); // /api/auth/config、login、logout、me
 
 | 状态 | 不共享的后果 | 配置 |
 | --- | --- | --- |
-| Data Protection 密钥环 | PKCE code_verifier 随加密的 `state` 往返，回调落到另一实例时无法解密，登录失败；会话 Cookie 也无法互认 | `DataProtection:Provider=Redis` 或 `FileSystem`，并设置相同的 `ApplicationName` |
-| 登录流程状态 | 浏览器绑定只存在发起登录的实例，回调落到其他实例被判为 `invalid_callback` | `FlowState:Provider=Redis` |
+| Data Protection 密钥环 | FlowState 的 verifier/nonce、PKCE `state` 和会话 Cookie 都依赖它；回调落到另一实例时无法解密，登录失败并按 fail closed 消费流程 | `DataProtection:Provider=Redis` 或 `FileSystem`，并设置相同的 `ApplicationName` |
+| 登录流程状态 | 浏览器绑定只存在发起登录的实例，回调落到其他实例被判为 `invalid_callback` | `FlowState:Provider=Redis`，并为每个应用设置唯一且各副本一致的 `FlowState:Redis:KeyPrefix` |
 | 刷新协调 | 多个实例同时用同一 refresh token 刷新，旋转令牌被重复消费，Provider 判定重放并撤销整个令牌族，用户被登出 | `TokenRefresh:Provider=Redis` |
 
 ```json
 {
   "Auth": {
     "Redis": { "Configuration": "redis:6379,password=<secret>", "KeyPrefix": "NexusAuth:my-app" },
-    "FlowState": { "Provider": "Redis" },
+    "FlowState": {
+      "Provider": "Redis",
+      "Redis": { "KeyPrefix": "NexusAuth:oidc:flow:my-app" }
+    },
     "TokenRefresh": { "Provider": "Redis" },
     "DataProtection": { "Provider": "Redis", "ApplicationName": "my-app" }
   }
 }
 ```
 
-- `Auth:Redis` 注册一个共享的 `IConnectionMultiplexer`，流程状态、刷新协调与密钥环都复用它；应用已自行注册 `IConnectionMultiplexer` 时可留空。旧配置 `FlowState:Redis:Configuration` 仍然有效。
+- `Auth:Redis` 注册一个共享的 `IConnectionMultiplexer`，流程状态、刷新协调与密钥环都复用它；应用已自行注册 `IConnectionMultiplexer` 时可留空。其中 `Auth:Redis:KeyPrefix` 用于刷新协调和密钥环，流程状态使用独立的 `Auth:FlowState:Redis:KeyPrefix`。旧配置 `FlowState:Redis:Configuration` 仍然有效。
+- FlowState Redis 只保存浏览器绑定摘要、过期时间和加密后的 verifier/nonce，不保存这些字段的明文。Data Protection 密钥环必须由宿主安全保护、备份并限制访问；若密钥环也存 Redis，仍须启用 ACL、TLS 与静态加密。Redis 中的状态元数据、绑定摘要和密钥材料都不能仅依赖 v2 字段加密。
 - Redis 刷新协调：同一 refresh token 只由持有锁的实例兑换，结果用 Data Protection 加密后在 Redis 保存 `TokenRefresh:ResultLifetime`（默认 30 秒），其余实例直接复用。键中只出现令牌的 SHA-256 摘要，不保存明文令牌。
 - 密钥环选 `FileSystem` 时，`KeyPath` 必须是所有实例挂载的同一共享目录。需要静态加密密钥时，可在调用 SDK 后继续使用 `services.AddDataProtection().ProtectKeysWith...()`。
 - `DataProtection:Provider=None` 表示由应用自行调用 `AddDataProtection()`，适合已有统一密钥管理的项目。

@@ -51,13 +51,10 @@ public class ConsentModel(IConsentStore consentStore, IAuthorizationService auth
     {
         var userId = GetUserId();
         var request = await LoadRequestAsync(ct);
-        if (request is null || userId is null || !await consentStore.ApproveRequestAsync(Id, userId.Value, false, ct))
-            return InvalidRequest();
-        var consumed = await consentStore.ConsumeApprovedRequestAsync(Id, userId.Value, ct);
-        if (consumed is null)
+        if (request is null || userId is null || !await consentStore.DenyRequestAsync(Id, userId.Value, ct))
             return InvalidRequest();
 
-        var query = QueryHelpers.ParseQuery(consumed.Query);
+        var query = QueryHelpers.ParseQuery(request.Query);
         var redirectUri = GetValue(query, "redirect_uri");
         if (!(await clientService.ValidateClientRedirectUriAsync(GetValue(query, "client_id"), redirectUri, ct)).IsSuccess)
             return InvalidRequest();

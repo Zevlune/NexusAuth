@@ -148,6 +148,8 @@ internal sealed class InMemoryConsentStore : IConsentStore
 
     public int ApproveCalls { get; private set; }
 
+    public int DenyCalls { get; private set; }
+
     public int HasGrantCalls { get; private set; }
 
     public IReadOnlyList<ConsentGrantRecord> Grants
@@ -177,7 +179,8 @@ internal sealed class InMemoryConsentStore : IConsentStore
         lock (gate)
         {
             var request = Find(id, userId);
-            return Task.FromResult(request is null || request.Status == InMemoryConsentStatus.Consumed
+            return Task.FromResult(request is null
+                || request.Status is InMemoryConsentStatus.Denied or InMemoryConsentStatus.Consumed
                 ? null
                 : new ConsentRequestState(request.Query, request.Remember));
         }
@@ -195,6 +198,21 @@ internal sealed class InMemoryConsentStore : IConsentStore
 
             request.Status = InMemoryConsentStatus.Approved;
             request.Remember = remember;
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<bool> DenyRequestAsync(string id, Guid userId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (gate)
+        {
+            DenyCalls++;
+            var request = Find(id, userId);
+            if (request is null || request.Status != InMemoryConsentStatus.Pending)
+                return Task.FromResult(false);
+
+            request.Status = InMemoryConsentStatus.Denied;
             return Task.FromResult(true);
         }
     }
@@ -341,6 +359,7 @@ internal enum InMemoryConsentStatus
 {
     Pending,
     Approved,
+    Denied,
     Consumed,
 }
 

@@ -111,6 +111,116 @@ public sealed class ConsentStorePostgreSqlTests
             userId,
             remember: false,
             CancellationToken.None));
+        Assert.False(await store.DenyRequestAsync(
+            expiredId,
+            userId,
+            CancellationToken.None));
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Request_denial_is_user_bound_pending_only_and_terminal(bool _)
+    {
+        await InstallUpgradeAsync();
+
+        var userId = Guid.NewGuid();
+        await using var setupContext = CreateContext();
+        await CreateUserAsync(setupContext, userId);
+        var store = CreateStore(setupContext);
+        var requestId = await store.CreateRequestAsync(
+            userId,
+            "client_id=client&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback&state=state-123",
+            CancellationToken.None);
+
+        Assert.False(await store.DenyRequestAsync(
+            requestId,
+            Guid.NewGuid(),
+            CancellationToken.None));
+
+        await using var denyContext1 = CreateContext();
+        await using var denyContext2 = CreateContext();
+        var denials = await Task.WhenAll(
+            CreateStore(denyContext1).DenyRequestAsync(
+                requestId,
+                userId,
+                CancellationToken.None),
+            CreateStore(denyContext2).DenyRequestAsync(
+                requestId,
+                userId,
+                CancellationToken.None));
+        Assert.Single(denials, denied => denied);
+
+        await using var verificationContext = CreateContext();
+        var request = await verificationContext.Set<ConsentRequest>()
+            .SingleAsync(value => value.RequestIdHash == ConsentRequest.HashRequestId(requestId));
+        Assert.Equal(ConsentRequestStatus.Denied, request.Status);
+        Assert.Null(request.ApprovedAt);
+        Assert.Null(request.ConsumedAt);
+        Assert.Null(await CreateStore(verificationContext).GetRequestAsync(
+            requestId,
+            userId,
+            CancellationToken.None));
+        Assert.False(await CreateStore(verificationContext).ApproveRequestAsync(
+            requestId,
+            userId,
+            remember: false,
+            CancellationToken.None));
+        Assert.False(await CreateStore(verificationContext).DenyRequestAsync(
+            requestId,
+            userId,
+            CancellationToken.None));
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Concurrent_approval_and_denial_only_one_wins(bool _)
+    {
+        await InstallUpgradeAsync();
+
+        var userId = Guid.NewGuid();
+        await using var setupContext = CreateContext();
+        await CreateUserAsync(setupContext, userId);
+        var requestId = await CreateStore(setupContext).CreateRequestAsync(
+            userId,
+            "client_id=client&scope=" + OidcScopes.OpenId,
+            CancellationToken.None);
+
+        await using var approveContext = CreateContext();
+        await using var denyContext = CreateContext();
+        var results = await Task.WhenAll(
+            CreateStore(approveContext).ApproveRequestAsync(
+                requestId,
+                userId,
+                remember: false,
+                CancellationToken.None),
+            CreateStore(denyContext).DenyRequestAsync(
+                requestId,
+                userId,
+                CancellationToken.None));
+        Assert.Single(results, succeeded => succeeded);
+
+        await using var verificationContext = CreateContext();
+        var request = await verificationContext.Set<ConsentRequest>()
+            .SingleAsync(value => value.RequestIdHash == ConsentRequest.HashRequestId(requestId));
+        Assert.Contains(
+            request.Status,
+            new[] { ConsentRequestStatus.Approved, ConsentRequestStatus.Denied });
+        Assert.Equal(request.Status == ConsentRequestStatus.Approved, request.ApprovedAt.HasValue);
+        Assert.Null(request.ConsumedAt);
+
+        var oppositeResult = request.Status == ConsentRequestStatus.Approved
+            ? await CreateStore(verificationContext).DenyRequestAsync(
+                requestId,
+                userId,
+                CancellationToken.None)
+            : await CreateStore(verificationContext).ApproveRequestAsync(
+                requestId,
+                userId,
+                remember: false,
+                CancellationToken.None);
+        Assert.False(oppositeResult);
     }
 
     [PostgreSqlTheory]
@@ -513,16 +623,52 @@ public sealed class ConsentStorePostgreSqlTests
                 CREATE TABLE IF NOT EXISTS nexusauth.users (
                     id uuid NOT NULL,
                     username varchar(100) NOT NULL,
+                    external_id varchar(256),
                     password_hash varchar(256) NOT NULL,
+                    email varchar(256),
+                    phone_number varchar(20),
                     nickname varchar(100) NOT NULL,
+                    given_name varchar(100),
+                    family_name varchar(100),
+                    middle_name varchar(100),
+                    honorific_prefix varchar(50),
+                    honorific_suffix varchar(50),
+                    profile_url varchar(2048),
+                    title varchar(256),
+                    user_type varchar(100),
+                    preferred_language varchar(35),
+                    locale varchar(35),
+                    timezone varchar(100),
                     gender smallint NOT NULL,
+                    ethnicity varchar(50),
                     is_active boolean NOT NULL,
                     is_system_account boolean NOT NULL,
                     failed_login_attempts integer NOT NULL,
+                    locked_until timestamptz,
+                    token_invalid_before timestamptz,
                     created_at timestamptz NOT NULL,
                     updated_at timestamptz NOT NULL,
                     CONSTRAINT pk_users PRIMARY KEY (id)
                 );
+
+                ALTER TABLE nexusauth.users
+                    ADD COLUMN IF NOT EXISTS external_id varchar(256),
+                    ADD COLUMN IF NOT EXISTS email varchar(256),
+                    ADD COLUMN IF NOT EXISTS phone_number varchar(20),
+                    ADD COLUMN IF NOT EXISTS given_name varchar(100),
+                    ADD COLUMN IF NOT EXISTS family_name varchar(100),
+                    ADD COLUMN IF NOT EXISTS middle_name varchar(100),
+                    ADD COLUMN IF NOT EXISTS honorific_prefix varchar(50),
+                    ADD COLUMN IF NOT EXISTS honorific_suffix varchar(50),
+                    ADD COLUMN IF NOT EXISTS profile_url varchar(2048),
+                    ADD COLUMN IF NOT EXISTS title varchar(256),
+                    ADD COLUMN IF NOT EXISTS user_type varchar(100),
+                    ADD COLUMN IF NOT EXISTS preferred_language varchar(35),
+                    ADD COLUMN IF NOT EXISTS locale varchar(35),
+                    ADD COLUMN IF NOT EXISTS timezone varchar(100),
+                    ADD COLUMN IF NOT EXISTS ethnicity varchar(50),
+                    ADD COLUMN IF NOT EXISTS locked_until timestamptz,
+                    ADD COLUMN IF NOT EXISTS token_invalid_before timestamptz;
                 """);
         }
 

@@ -1,8 +1,8 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
+using NexusAuth.Application.Services.Security;
 
 namespace NexusAuth.Host.Authentication;
 
@@ -19,23 +19,22 @@ public class SliderCaptchaChallengeProtector : ISliderCaptchaChallengeProtector
 
     private readonly ITimeLimitedDataProtector protector;
     private readonly SliderCaptchaOptions options;
-    private readonly IMemoryCache cache;
-    private readonly object consumptionLock = new();
+    private readonly BoundedSecurityStateCache<bool> consumedChallenges;
 
     public SliderCaptchaChallengeProtector(
         IDataProtectionProvider dataProtectionProvider,
-        IOptions<SliderCaptchaOptions> options,
-        IMemoryCache cache)
+        IOptions<SliderCaptchaOptions> options)
     {
         protector = dataProtectionProvider
             .CreateProtector(Purpose)
             .ToTimeLimitedDataProtector();
         this.options = options.Value;
-        this.cache = cache;
+        consumedChallenges = new BoundedSecurityStateCache<bool>(
+            this.options.ConsumedChallengeCacheCapacity);
     }
 
     public SliderCaptchaChallengeProtector(IDataProtectionProvider dataProtectionProvider)
-        : this(dataProtectionProvider, Options.Create(new SliderCaptchaOptions()), new MemoryCache(new MemoryCacheOptions()))
+        : this(dataProtectionProvider, Options.Create(new SliderCaptchaOptions()))
     {
     }
 
@@ -115,15 +114,10 @@ public class SliderCaptchaChallengeProtector : ISliderCaptchaChallengeProtector
         if (Math.Abs(challenge.TargetOffsetPixels - offsetPixels.Value) > options.TolerancePixels)
             return false;
 
-        lock (consumptionLock)
-        {
-            var cacheKey = $"nexusauth:slider-captcha:consumed:{challenge.Nonce}";
-            if (cache.TryGetValue(cacheKey, out _))
-                return false;
-
-            cache.Set(cacheKey, true, TimeSpan.FromSeconds(options.ChallengeLifetimeSeconds));
-            return true;
-        }
+        return consumedChallenges.TryAdd(
+            challenge.Nonce,
+            true,
+            DateTimeOffset.UtcNow,
+            TimeSpan.FromSeconds(options.ChallengeLifetimeSeconds));
     }
-
 }

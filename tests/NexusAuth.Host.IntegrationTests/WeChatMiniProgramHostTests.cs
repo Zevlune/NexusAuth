@@ -151,6 +151,61 @@ public sealed class WeChatMiniProgramHostTests
 
     [PostgreSqlTheory]
     [InlineData(true)]
+    public async Task External_identity_scope_keeps_distinct_openids_and_providers_isolated(bool _)
+    {
+        var issuer = $"identity-scope-{Guid.NewGuid():N}";
+        const string provider = WeChatMiniProgramLoginService.Provider;
+        const string otherProvider = "custom_provider";
+        const string unionId = "shared-unionid";
+        var firstUser = User.Create($"wx_{Guid.NewGuid():N}", "test-password", "第一个 OpenID");
+        User first;
+        await using (var context = CreateContext())
+        {
+            first = await new UserExternalIdentityRepository(new TestUnitOfWork(context)).GetOrCreateUserAsync(
+                firstUser,
+                UserExternalIdentity.Create(firstUser.Id, provider, issuer, "openid-a", unionId));
+        }
+
+        var secondUser = User.Create($"wx_{Guid.NewGuid():N}", "test-password", "第二个 OpenID");
+        User second;
+        await using (var context = CreateContext())
+        {
+            second = await new UserExternalIdentityRepository(new TestUnitOfWork(context)).GetOrCreateUserAsync(
+                secondUser,
+                UserExternalIdentity.Create(secondUser.Id, provider, issuer, "openid-b", unionId));
+        }
+
+        var otherProviderUser = User.Create($"wx_{Guid.NewGuid():N}", "test-password", "其他 Provider");
+        User otherProviderResult;
+        await using (var context = CreateContext())
+        {
+            otherProviderResult = await new UserExternalIdentityRepository(new TestUnitOfWork(context)).GetOrCreateUserAsync(
+                otherProviderUser,
+                UserExternalIdentity.Create(otherProviderUser.Id, otherProvider, issuer, "openid-a", unionId));
+        }
+
+        Assert.NotEqual(first.Id, second.Id);
+        Assert.NotEqual(first.Id, otherProviderResult.Id);
+        Assert.NotEqual(second.Id, otherProviderResult.Id);
+
+        await using var db = CreateContext();
+        var repository = new UserExternalIdentityRepository(new TestUnitOfWork(db));
+        var firstLookup = await repository.FindBySubjectAsync(provider, issuer, "openid-a");
+        var secondLookup = await repository.FindBySubjectAsync(provider, issuer, "openid-b");
+        var otherProviderLookup = await repository.FindBySubjectAsync(otherProvider, issuer, "openid-a");
+        Assert.NotNull(firstLookup);
+        Assert.NotNull(secondLookup);
+        Assert.NotNull(otherProviderLookup);
+        Assert.Equal(first.Id, firstLookup.UserId);
+        Assert.Equal(second.Id, secondLookup.UserId);
+        Assert.Equal(otherProviderResult.Id, otherProviderLookup.UserId);
+        Assert.Equal(3, await db.UserExternalIdentities.CountAsync(identity => identity.Issuer == issuer));
+        var userIds = new[] { first.Id, second.Id, otherProviderResult.Id };
+        Assert.Equal(3, await db.Users.CountAsync(user => userIds.Contains(user.Id)));
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(true)]
     public async Task Login_with_nickname_creates_and_updates_user_without_touching_other_users(bool _)
     {
         using var harness = await Harness.CreateAsync();

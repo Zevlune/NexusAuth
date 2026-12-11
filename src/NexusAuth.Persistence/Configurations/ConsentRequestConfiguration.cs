@@ -18,11 +18,12 @@ public sealed class ConsentRequestConfiguration : IEntityTypeConfiguration<Conse
                 "expires_at > created_at");
             table.HasCheckConstraint(
                 "ck_consent_requests_status",
-                "status IN ('Pending', 'Approved', 'Consumed')");
+                "status IN ('Pending', 'Approved', 'Denied', 'Consumed')");
             table.HasCheckConstraint(
                 "ck_consent_requests_state_timestamps",
                 "(status = 'Pending' AND approved_at IS NULL AND consumed_at IS NULL) "
                 + "OR (status = 'Approved' AND approved_at IS NOT NULL AND consumed_at IS NULL) "
+                + "OR (status = 'Denied' AND approved_at IS NULL AND consumed_at IS NULL) "
                 + "OR (status = 'Consumed' AND approved_at IS NOT NULL AND consumed_at IS NOT NULL)");
         });
 

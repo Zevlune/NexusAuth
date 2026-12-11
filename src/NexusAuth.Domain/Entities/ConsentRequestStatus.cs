@@ -4,5 +4,6 @@ public enum ConsentRequestStatus
 {
     Pending,
     Approved,
+    Denied,
     Consumed,
 }

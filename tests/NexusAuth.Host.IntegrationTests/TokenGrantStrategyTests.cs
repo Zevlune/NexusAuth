@@ -1,9 +1,14 @@
+using System.Collections.Concurrent;
+using System.Net;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using NexusAuth.Application.Clients;
 using NexusAuth.Application.Services.Authorization;
 using NexusAuth.Application.Services.DeviceAuthorization;
@@ -13,6 +18,7 @@ using NexusAuth.Application.Services.Tokens;
 using NexusAuth.Application.Users;
 using NexusAuth.Domain.AggregateRoots.OAuthClients;
 using NexusAuth.Domain.AggregateRoots.Users;
+using NexusAuth.Domain.Entities;
 using NexusAuth.Domain.Repositories;
 using NexusAuth.Host.Controllers;
 using NexusAuth.Host.TokenEndpoint;
@@ -387,6 +393,59 @@ public class TokenGrantStrategyTests
     }
 
     [Theory]
+    [InlineData("blacklisted")]
+    [InlineData("disabled")]
+    public async Task WeChat_concurrent_winner_policy_rejection_has_no_profile_or_token_side_effects(string winnerState)
+    {
+        var winner = User.Create($"winner-{Guid.NewGuid():N}", "test-password", "并发 winner");
+        if (winnerState == "disabled")
+            winner.UpdateScimProfile(winner.Username, winner.Nickname, isActive: false);
+
+        var policy = new TestSecurityPolicy();
+        if (winnerState == "blacklisted")
+            policy.BlockedUsers.Add(winner.Id);
+
+        using var harness = new ConcurrentWeChatGrantHarness(winner, policy);
+        var results = await Task.WhenAll(
+            harness.ExecuteAsync("same-code", "不应写入"),
+            harness.ExecuteAsync("same-code", "不应写入"));
+
+        Assert.All(results, result => AssertError(result, 400, "invalid_grant"));
+        Assert.Equal(2, harness.GetOrCreateCalls);
+        Assert.Equal(2, harness.CandidateIds.Distinct().Count());
+        Assert.Equal(0, harness.UserUpdateCalls);
+        Assert.Empty(harness.TokenCalls);
+    }
+
+    [Fact]
+    public async Task WeChat_concurrent_legal_winner_is_shared_and_tokens_are_issued()
+    {
+        var winner = User.Create($"winner-{Guid.NewGuid():N}", "test-password", "并发合法用户");
+        using var harness = new ConcurrentWeChatGrantHarness(winner, new TestSecurityPolicy());
+
+        var results = await Task.WhenAll(
+            harness.ExecuteAsync("same-code", winner.Nickname),
+            harness.ExecuteAsync("same-code", winner.Nickname));
+        var responses = results
+            .Select(result => JsonSerializer.SerializeToElement(Assert.IsType<OkObjectResult>(result).Value))
+            .ToArray();
+
+        Assert.All(responses, response =>
+        {
+            Assert.Equal(winner.Id.ToString(), response.GetProperty("user").GetProperty("sub").GetString());
+            Assert.Equal("access", response.GetProperty("access_token").GetString());
+            Assert.Equal("refresh", response.GetProperty("refresh_token").GetString());
+            Assert.Equal("id", response.GetProperty("id_token").GetString());
+        });
+        Assert.Equal(2, harness.GetOrCreateCalls);
+        Assert.Equal(2, harness.CandidateIds.Distinct().Count());
+        Assert.Equal(0, harness.UserUpdateCalls);
+        Assert.Equal(2, harness.TokenCalls.Count(value => value == nameof(ITokenService.IssueAccessTokenWithMetadataAsync)));
+        Assert.Equal(2, harness.TokenCalls.Count(value => value == nameof(ITokenService.IssueRefreshTokenAsync)));
+        Assert.Equal(2, harness.TokenCalls.Count(value => value == nameof(ITokenService.IssueIdTokenAsync)));
+    }
+
+    [Theory]
     [InlineData("invalid_client", 401, "invalid_client", false)]
     [InlineData("invalid_request", 400, "invalid_request", false)]
     [InlineData("unauthorized_client", 400, "unauthorized_client", false)]
@@ -594,6 +653,136 @@ public class TokenGrantStrategyTests
         Assert.Equal(1, userPolicyChecks);
     }
 
+    [Theory]
+    [InlineData(OAuthGrantTypes.AuthorizationCode, nameof(ITokenService.IssueAccessTokenWithMetadataAsync))]
+    [InlineData(OAuthGrantTypes.AuthorizationCode, nameof(ITokenService.IssueRefreshTokenAsync))]
+    [InlineData(OAuthGrantTypes.AuthorizationCode, nameof(ITokenService.IssueIdTokenAsync))]
+    [InlineData(OAuthGrantTypes.DeviceCode, nameof(ITokenService.IssueAccessTokenWithMetadataAsync))]
+    [InlineData(OAuthGrantTypes.DeviceCode, nameof(ITokenService.IssueRefreshTokenAsync))]
+    [InlineData(OAuthGrantTypes.DeviceCode, nameof(ITokenService.IssueIdTokenAsync))]
+    public async Task Expected_token_issuance_failures_roll_back_and_stop_at_the_failing_stage(
+        string grantType,
+        string failingStage)
+    {
+        var user = User.Create("issuance-failure-user", "test-password", "Issuance Failure User");
+        var exchange = new RollbackTrackingGrantExchange(user);
+        var calls = new List<string>();
+        var services = GrantStrategyServices(grantType, user, exchange);
+        services.AddSingleton(Stub<ITokenService>((method, _) =>
+        {
+            calls.Add(method.Name);
+            if (method.Name == failingStage)
+                throw new TokenIssuanceException("issuance failed");
+            return SuccessfulTokenStageResult(method.Name);
+        }));
+
+        using var provider = services.BuildServiceProvider();
+        var result = await ExecuteGrantExchangeAsync(provider, grantType);
+
+        AssertError(result, 400, "invalid_grant");
+        Assert.Equal(ExpectedTokenCalls(failingStage), calls);
+        Assert.Equal(1, exchange.Executions);
+        Assert.False(exchange.CommitRequested.GetValueOrDefault(true));
+        Assert.True(exchange.RollbackObserved);
+    }
+
+    [Theory]
+    [InlineData(OAuthGrantTypes.AuthorizationCode)]
+    [InlineData(OAuthGrantTypes.DeviceCode)]
+    public async Task Expected_token_issuance_failures_log_only_safe_fields(string grantType)
+    {
+        var user = User.Create("issuance-log-user", "test-password", "Issuance Log User");
+        var exchange = new RollbackTrackingGrantExchange(user);
+        var authorizationLogger = new CollectingLogger<AuthorizationCodeGrantStrategy>();
+        var deviceLogger = new CollectingLogger<DeviceCodeGrantStrategy>();
+        var services = GrantStrategyServices(grantType, user, exchange);
+        services.AddSingleton<ILogger<AuthorizationCodeGrantStrategy>>(authorizationLogger);
+        services.AddSingleton<ILogger<DeviceCodeGrantStrategy>>(deviceLogger);
+
+        var exceptionMessageSentinel = $"synthetic-response-message-{grantType}-sentinel";
+        var innerExceptionSentinel = $"synthetic-inner-exception-{grantType}-sentinel";
+        var grantSecret = $"synthetic-grant-request-{grantType}-sentinel";
+        var verifierSecret = $"synthetic-code-verifier-{grantType}-sentinel";
+        var clientSecret = $"synthetic-client-secret-{grantType}-sentinel";
+        var issuanceException = new TokenIssuanceException(
+            exceptionMessageSentinel,
+            new InvalidOperationException(innerExceptionSentinel));
+        services.AddSingleton(Stub<ITokenService>((method, _) =>
+            method.Name == nameof(ITokenService.IssueAccessTokenWithMetadataAsync)
+                ? throw issuanceException
+                : null));
+
+        var request = grantType == OAuthGrantTypes.AuthorizationCode
+            ? new TokenRequest(
+                grantType,
+                "grant-client",
+                clientSecret,
+                Code: grantSecret,
+                RedirectUri: "https://client/callback",
+                CodeVerifier: verifierSecret)
+            : new TokenRequest(
+                grantType,
+                "grant-client",
+                clientSecret,
+                DeviceCode: grantSecret);
+
+        using var provider = services.BuildServiceProvider();
+        var result = await ExecuteAsync(provider, Context(request));
+
+        AssertError(result, 400, "invalid_grant");
+        var entries = grantType == OAuthGrantTypes.AuthorizationCode
+            ? authorizationLogger.Entries
+            : deviceLogger.Entries;
+        var otherEntries = grantType == OAuthGrantTypes.AuthorizationCode
+            ? deviceLogger.Entries
+            : authorizationLogger.Entries;
+        var entry = Assert.Single(entries, entry => entry.Level == LogLevel.Warning);
+        Assert.Empty(otherEntries);
+        Assert.Null(entry.Exception);
+        AssertLoggedProperty(entry, "GrantType", grantType);
+        AssertLoggedProperty(entry, "ClientId", "grant-client");
+        AssertLoggedProperty(entry, "UserId", user.Id.ToString());
+        AssertLoggedProperty(entry, "Stage", "access_token");
+
+        var renderedLog = entry.Message + Environment.NewLine + string.Join(
+            Environment.NewLine,
+            entry.Properties.Select(property => $"{property.Key}={property.Value}"));
+        var syntheticSecrets = new[]
+        {
+            exceptionMessageSentinel,
+            innerExceptionSentinel,
+            grantSecret,
+            verifierSecret,
+            clientSecret,
+        };
+        foreach (var syntheticSecret in syntheticSecrets)
+            Assert.False(renderedLog.Contains(syntheticSecret, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Unexpected_authorization_code_signing_fault_propagates_after_rollback()
+    {
+        var user = User.Create("signing-failure-user", "test-password", "Signing Failure User");
+        var exchange = new RollbackTrackingGrantExchange(user);
+        var calls = new List<string>();
+        var services = GrantStrategyServices(OAuthGrantTypes.AuthorizationCode, user, exchange);
+        services.AddSingleton(Stub<ITokenService>((method, _) =>
+        {
+            calls.Add(method.Name);
+            throw new InvalidOperationException("signing provider unavailable");
+        }));
+
+        using var provider = services.BuildServiceProvider();
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ExecuteGrantExchangeAsync(provider, OAuthGrantTypes.AuthorizationCode));
+
+        Assert.Equal("signing provider unavailable", exception.Message);
+        Assert.Equal([nameof(ITokenService.IssueAccessTokenWithMetadataAsync)], calls);
+        Assert.Equal(1, exchange.Executions);
+        Assert.Null(exchange.CommitRequested);
+        Assert.True(exchange.RollbackObserved);
+    }
+
     [Fact]
     public async Task Authorization_code_from_before_security_reset_cannot_issue_tokens()
     {
@@ -616,6 +805,98 @@ public class TokenGrantStrategyTests
         Assert.False(issuanceAttempted);
     }
 
+    private static IServiceCollection GrantStrategyServices(
+        string grantType,
+        User user,
+        IGrantExchangeTransaction exchange)
+    {
+        const string clientId = "grant-client";
+        const string scope = OidcScopes.OpenId + " " + OidcScopes.OfflineAccess;
+
+        var client = OAuthClient.Create(
+            clientId,
+            "Grant strategy client",
+            allowedScopes: [OidcScopes.OpenId, OidcScopes.OfflineAccess],
+            allowedGrantTypes: [grantType]);
+        var services = Services();
+        services.AddSingleton(exchange);
+        services.AddSingleton(Stub<IClientService>((method, _) =>
+            method.Name == nameof(IClientService.AuthenticateClientAsync)
+                ? Task.FromResult(ClientAuthenticationResult.Success(client))
+                : null));
+        services.AddSingleton(Stub<ISecurityPolicyService>((method, _) =>
+            method.Name == nameof(ISecurityPolicyService.CheckUser)
+                ? PolicyCheckResult.Success()
+                : null));
+
+        if (grantType == OAuthGrantTypes.AuthorizationCode)
+        {
+            services.AddSingleton(Stub<IAuthorizationService>((method, _) =>
+                method.Name == nameof(IAuthorizationService.ValidateAndConsumeCodeAsync)
+                    ? Task.FromResult(AuthorizationCodeResult.Success(
+                        user.Id,
+                        clientId,
+                        scope,
+                        "nonce",
+                        null,
+                        DateTimeOffset.UtcNow.AddMinutes(-1),
+                        "pwd",
+                        "pwd"))
+                    : null));
+        }
+        else
+        {
+            services.AddSingleton(Stub<IDeviceAuthorizationService>((method, _) =>
+                method.Name == nameof(IDeviceAuthorizationService.PollAuthenticatedAsync)
+                    ? Task.FromResult(DeviceAuthorizationPollResult.Success(user.Id, clientId, scope))
+                    : null));
+        }
+
+        return services;
+    }
+
+    private static Task<IActionResult> ExecuteGrantExchangeAsync(IServiceProvider provider, string grantType)
+    {
+        var request = grantType == OAuthGrantTypes.AuthorizationCode
+            ? new TokenRequest(
+                grantType,
+                "grant-client",
+                "client-secret",
+                Code: "authorization-code-secret",
+                RedirectUri: "https://client/callback",
+                CodeVerifier: "verifier")
+            : new TokenRequest(
+                grantType,
+                "grant-client",
+                "client-secret",
+                DeviceCode: "device-code-secret");
+        return ExecuteAsync(provider, Context(request));
+    }
+
+    private static string[] ExpectedTokenCalls(string failingStage) => failingStage switch
+    {
+        nameof(ITokenService.IssueAccessTokenWithMetadataAsync) =>
+            [nameof(ITokenService.IssueAccessTokenWithMetadataAsync)],
+        nameof(ITokenService.IssueRefreshTokenAsync) =>
+            [nameof(ITokenService.IssueAccessTokenWithMetadataAsync), nameof(ITokenService.IssueRefreshTokenAsync)],
+        nameof(ITokenService.IssueIdTokenAsync) =>
+            [
+                nameof(ITokenService.IssueAccessTokenWithMetadataAsync),
+                nameof(ITokenService.IssueRefreshTokenAsync),
+                nameof(ITokenService.IssueIdTokenAsync),
+            ],
+        _ => throw new ArgumentOutOfRangeException(nameof(failingStage), failingStage, "Unknown token issuance stage."),
+    };
+
+    private static object SuccessfulTokenStageResult(string methodName) => methodName switch
+    {
+        nameof(ITokenService.IssueAccessTokenWithMetadataAsync) =>
+            Task.FromResult(new TokenIssueResult("access", "jti", DateTime.UtcNow.AddMinutes(5))),
+        nameof(ITokenService.IssueRefreshTokenAsync) => Task.FromResult("refresh"),
+        nameof(ITokenService.IssueIdTokenAsync) => Task.FromResult("id"),
+        _ => throw new InvalidOperationException($"Unexpected token service call: {methodName}"),
+    };
+
     private static IClientService AcceptingDeviceClient() => Stub<IClientService>((_, _) =>
         Task.FromResult(ClientAuthenticationResult.Success(OAuthClient.Create("client", "Device client",
             allowedGrantTypes: [OAuthGrantTypes.DeviceCode]))));
@@ -624,6 +905,7 @@ public class TokenGrantStrategyTests
     {
         var services = AutoDependencyServices.Create();
         services.AddOptions();
+        services.AddLogging();
         services.Configure<JwtOptions>(options => { options.Issuer = "https://issuer.example"; options.AccessTokenLifetimeMinutes = 5; });
         services.Configure<WeChatMiniProgramOptions>(options => { options.ClientId = "mini"; options.Enabled = true; });
         services.AddSingleton(Stub<IClientService>());
@@ -689,12 +971,215 @@ public class TokenGrantStrategyTests
         Assert.Equal("no-cache", context.HttpContext.Response.Headers.Pragma.ToString());
     }
 
+    private static void AssertLoggedProperty(LogEntry entry, string name, string expectedValue)
+    {
+        var property = Assert.Single(entry.Properties, property => property.Key == name);
+        Assert.Equal(expectedValue, property.Value?.ToString());
+    }
+
     private static T Stub<T>(Func<MethodInfo, object?[]?, object?>? handler = null) where T : class
     {
         var service = DispatchProxy.Create<T, ServiceProxy>();
         ((ServiceProxy)(object)service).Handler = handler ?? ((method, _) => throw new InvalidOperationException($"Unexpected call: {method.Name}"));
         return service;
     }
+
+    private sealed class CollectingLogger<T> : ILogger<T>
+    {
+        public List<LogEntry> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var properties = state is IEnumerable<KeyValuePair<string, object?>> values
+                ? values.ToArray()
+                : [];
+            Entries.Add(new LogEntry(logLevel, formatter(state, exception), exception, properties));
+        }
+    }
+
+    private sealed class ConcurrentWeChatGrantHarness : IDisposable
+    {
+        private const string ClientId = "mini";
+        private const string FullScope = OidcScopes.OpenId + " " + OidcScopes.Profile + " " + OidcScopes.OfflineAccess;
+        private readonly TaskCompletionSource<bool> bothProvisioning = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly HttpClient weChatClient;
+        private readonly ConcurrentQueue<Guid> candidateIds = [];
+        private readonly ConcurrentQueue<string> tokenCalls = [];
+        private readonly ServiceProvider provider;
+        private int getOrCreateCalls;
+        private int userUpdateCalls;
+
+        public ConcurrentWeChatGrantHarness(User winner, TestSecurityPolicy policy)
+        {
+            Winner = winner;
+            weChatClient = new HttpClient(new StaticWeChatHandler());
+            var clientFactory = Stub<IHttpClientFactory>((method, _) =>
+                method.Name == nameof(IHttpClientFactory.CreateClient) ? weChatClient : null);
+            var users = HardeningProxy.Create<IUserRepository>((method, _) =>
+            {
+                if (method.Name == nameof(IUserRepository.UpdateAsync))
+                    Interlocked.Increment(ref userUpdateCalls);
+                return null;
+            });
+            var identities = HardeningProxy.Create<IUserExternalIdentityRepository>((method, args) =>
+            {
+                switch (method.Name)
+                {
+                    case nameof(IUserExternalIdentityRepository.FindBySubjectAsync):
+                        return Task.FromResult<UserExternalIdentity?>(null);
+                    case nameof(IUserExternalIdentityRepository.GetOrCreateUserAsync):
+                        var candidate = (User)args![0]!;
+                        candidateIds.Enqueue(candidate.Id);
+                        if (Interlocked.Increment(ref getOrCreateCalls) == 2)
+                            bothProvisioning.TrySetResult(true);
+                        return WaitForConcurrentWinnerAsync();
+                    default:
+                        return null;
+                }
+            });
+            var loginService = new WeChatMiniProgramLoginService(
+                clientFactory,
+                users,
+                identities,
+                Options.Create(new WeChatMiniProgramOptions
+                {
+                    Enabled = true,
+                    AutoProvisionUsers = true,
+                    AppId = "wx-concurrent-app",
+                    AppSecret = "test-secret",
+                    Code2SessionEndpoint = "https://wechat.example.test/sns/jscode2session",
+                }),
+                NullLogger<WeChatMiniProgramLoginService>.Instance,
+                policy.Service);
+            var client = OAuthClient.Create(
+                ClientId,
+                "Mini",
+                allowedScopes: [OidcScopes.OpenId, OidcScopes.Profile, OidcScopes.OfflineAccess],
+                allowedGrantTypes: [OAuthGrantTypes.WeChatMiniProgram, OAuthGrantTypes.RefreshToken],
+                tokenEndpointAuthMethod: OAuthClientAuthenticationMethods.None);
+            var clients = Stub<IClientService>((method, args) => method.Name switch
+            {
+                nameof(IClientService.AuthenticateClientAsync) =>
+                    Task.FromResult(ClientAuthenticationResult.Success(client)),
+                nameof(IClientService.ValidateScopesAsync) =>
+                    Task.FromResult(ScopeValidationResult.Success((string)args![1]!)),
+                _ => null,
+            });
+            var tokens = Stub<ITokenService>((method, _) =>
+            {
+                tokenCalls.Enqueue(method.Name);
+                return method.Name switch
+                {
+                    nameof(ITokenService.IssueAccessTokenWithMetadataAsync) =>
+                        Task.FromResult(new TokenIssueResult("access", "jti", DateTime.UtcNow.AddMinutes(5))),
+                    nameof(ITokenService.IssueRefreshTokenAsync) => Task.FromResult("refresh"),
+                    nameof(ITokenService.IssueIdTokenAsync) => Task.FromResult("id"),
+                    _ => null,
+                };
+            });
+
+            var services = Services();
+            services.AddSingleton(clientFactory);
+            services.AddSingleton(clients);
+            services.AddSingleton(tokens);
+            services.AddSingleton(policy.Service);
+            services.AddSingleton(users);
+            services.AddSingleton(identities);
+            services.AddSingleton<IWeChatMiniProgramLoginService>(loginService);
+            provider = services.BuildServiceProvider();
+        }
+
+        public User Winner { get; }
+        public int GetOrCreateCalls => Volatile.Read(ref getOrCreateCalls);
+        public int UserUpdateCalls => Volatile.Read(ref userUpdateCalls);
+        public IReadOnlyList<Guid> CandidateIds => candidateIds.ToArray();
+        public IReadOnlyList<string> TokenCalls => tokenCalls.ToArray();
+
+        public Task<IActionResult> ExecuteAsync(string code, string? nickname = null)
+        {
+            var context = Context(new TokenRequest(
+                OAuthGrantTypes.WeChatMiniProgram,
+                ClientId,
+                Code: code,
+                Scope: FullScope,
+                Nickname: nickname));
+            context.HttpContext.Request.ContentType = "application/x-www-form-urlencoded";
+            context.HttpContext.Request.ContentLength = 0;
+            return TokenGrantStrategyTests.ExecuteAsync(provider, context);
+        }
+
+        public void Dispose()
+        {
+            provider.Dispose();
+            weChatClient.Dispose();
+        }
+
+        private async Task<User> WaitForConcurrentWinnerAsync()
+        {
+            var completed = await Task.WhenAny(
+                bothProvisioning.Task,
+                Task.Delay(TimeSpan.FromSeconds(10)));
+            if (completed != bothProvisioning.Task)
+                throw new TimeoutException("Concurrent WeChat provisioning did not reach the repository.");
+            return Winner;
+        }
+    }
+
+    private sealed class StaticWeChatHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    """{"openid":"same-openid","unionid":"same-unionid","session_key":"server-only"}""",
+                    Encoding.UTF8,
+                    "application/json"),
+            });
+    }
+
+    private sealed class RollbackTrackingGrantExchange(User user) : IGrantExchangeTransaction
+    {
+        public int Executions { get; private set; }
+        public bool? CommitRequested { get; private set; }
+        public bool RollbackObserved { get; private set; }
+
+        public async Task<T> ExecuteAsync<T>(Func<CancellationToken, Task<(T Result, bool Commit)>> action, CancellationToken ct)
+        {
+            Executions++;
+            try
+            {
+                var (result, commit) = await action(ct);
+                CommitRequested = commit;
+                if (!commit)
+                    RollbackObserved = true;
+                return result;
+            }
+            catch
+            {
+                RollbackObserved = true;
+                throw;
+            }
+        }
+
+        public Task<User?> LockUserAsync(Guid userId, CancellationToken ct) => Task.FromResult<User?>(user);
+    }
+
+    private sealed record LogEntry(
+        LogLevel Level,
+        string Message,
+        Exception? Exception,
+        IReadOnlyList<KeyValuePair<string, object?>> Properties);
 
     public class ServiceProxy : DispatchProxy
     {

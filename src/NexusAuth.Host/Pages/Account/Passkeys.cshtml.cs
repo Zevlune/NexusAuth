@@ -34,8 +34,18 @@ public sealed class PasskeysModel(
     public async Task<IActionResult> OnPostAddAsync(CancellationToken ct)
     {
         if (!PasskeyEnabled) return NotFound();
-        if (!await VerifyIdentityAsync(ct)) return await ShowAsync(ct);
-        var token = enrollment.Protect(new WebAuthnEnrollmentState(UserId, "/account/passkeys"), TimeSpan.FromMinutes(5));
+        var verified = await VerifyIdentityAsync(ct);
+        if (verified is null) return await ShowAsync(ct);
+
+        var issuedAt = DateTimeOffset.UtcNow;
+        var expiresAt = issuedAt.AddMinutes(5);
+        var token = enrollment.Protect(
+            new WebAuthnEnrollmentState(
+                verified.UserId,
+                verified.TokenInvalidBefore,
+                expiresAt,
+                "/account/passkeys"),
+            expiresAt - issuedAt);
         return RedirectToPage("/Account/PasskeyEnrollment", new { token });
     }
 
@@ -55,7 +65,7 @@ public sealed class PasskeysModel(
     {
         // Every account currently has a password. Verify that fallback (and any
         // configured second factor) before removing even the last Passkey.
-        if (!await VerifyIdentityAsync(ct)) return await ShowAsync(ct);
+        if (await VerifyIdentityAsync(ct) is null) return await ShowAsync(ct);
         var credentials = await passkeys.GetAsync(UserId, ct);
         var requiresTotp = string.Equals(loginFlow.Value.FindStep(LoginFlowStepTypes.Totp)?.Requirement,
             LoginFlowRequirements.Required, StringComparison.OrdinalIgnoreCase);
@@ -77,7 +87,7 @@ public sealed class PasskeysModel(
 
     private Guid UserId => Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
 
-    private async Task<bool> VerifyIdentityAsync(CancellationToken ct)
+    private async Task<VerifiedIdentity?> VerifyIdentityAsync(CancellationToken ct)
     {
         var current = await users.FindByIdAsync(UserId, ct);
         var verified = current is null || string.IsNullOrWhiteSpace(CurrentPassword)
@@ -87,13 +97,30 @@ public sealed class PasskeysModel(
         if (verified is null || verified.Id != UserId)
         {
             ErrorMessage = "身份验证失败，请检查密码或稍后重试。";
-            return false;
+            return null;
         }
+
+        // Capture the epoch from the password-verification snapshot before
+        // TOTP validation can reload the tracked user with a newer epoch.
+        var verifiedUserId = verified.Id;
+        var verifiedTokenInvalidBefore = verified.TokenInvalidBefore;
         var valid = !await totp.IsEnabledAsync(UserId, ct) || await totp.ValidateAsync(UserId, TotpCode, ct);
         TotpCode = string.Empty;
         ModelState.Remove(nameof(TotpCode));
-        if (!valid) ErrorMessage = "动态验证码无效或已经使用。";
-        return valid;
+        if (!valid)
+        {
+            ErrorMessage = "动态验证码无效或已经使用。";
+            return null;
+        }
+
+        var account = await users.FindByIdAsync(verifiedUserId, ct);
+        if (account is not { IsActive: true })
+        {
+            ErrorMessage = "账号当前不可用，请稍后重试。";
+            return null;
+        }
+
+        return new VerifiedIdentity(verifiedUserId, verifiedTokenInvalidBefore);
     }
 
     private async Task LoadAsync(CancellationToken ct)
@@ -108,4 +135,6 @@ public sealed class PasskeysModel(
         await LoadAsync(ct);
         return Page();
     }
+
+    private sealed record VerifiedIdentity(Guid UserId, DateTimeOffset? TokenInvalidBefore);
 }
