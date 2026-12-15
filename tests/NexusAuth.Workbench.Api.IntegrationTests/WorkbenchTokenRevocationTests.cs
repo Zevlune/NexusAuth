@@ -122,6 +122,7 @@ public sealed class WorkbenchTokenRevocationTests
             factory = new WebApplicationFactory<WorkbenchApiModule>().WithWebHostBuilder(builder =>
             {
                 builder.UseEnvironment("Testing")
+                    .UseTestDatabasePlaceholder()
                     .UseSetting("Auth:Authority", Issuer)
                     .UseSetting("Auth:Audience", Audience)
                     .UseSetting("Auth:ClientId", ClientId)

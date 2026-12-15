@@ -1,0 +1,142 @@
+name: PR CI
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dotnet-main:
+    name: .NET / NexusAuth.sln
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: nexusauth_ci_utc_regression
+          POSTGRES_USER: nexusauth_ci
+          POSTGRES_PASSWORD: ci_example_password
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U nexusauth_ci -d nexusauth_ci_utc_regression"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet build NexusAuth.sln --configuration Release
+      - name: Initialize PostgreSQL test database
+        run: docker exec -i ${{ job.services.postgres.id }} psql -U nexusauth_ci -d nexusauth_ci_utc_regression -v ON_ERROR_STOP=1 < production-init.sql
+      - name: Test main solution
+        env:
+          NEXUSAUTH_TEST_POSTGRES_CONNECTION: "Host=127.0.0.1;Port=${{ job.services.postgres.ports['5432'] }};Database=nexusauth_ci_utc_regression;Username=nexusauth_ci;Password=ci_example_password"
+          NEXUSAUTH_TEST_REDIS: "127.0.0.1:${{ job.services.redis.ports['6379'] }}"
+        run: dotnet test NexusAuth.sln --configuration Release --no-build --logger trx --results-directory "$RUNNER_TEMP/test-results"
+      - name: Verify service tests ran and report skipped tests
+        run: |
+          python3 - "$RUNNER_TEMP/test-results" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          results = [
+              (test.attrib["testName"], test.attrib["outcome"])
+              for report in Path(sys.argv[1]).glob("*.trx")
+              for test in ET.parse(report).findall(".//{*}UnitTestResult")
+          ]
+          # Require evidence from both services even if a test project was not discovered.
+          for suite in ("NexusAuth.Host.IntegrationTests.PostgreSqlTimestampTests.",
+                        "NexusAuth.Workbench.Api.IntegrationTests.RedisFlowStateStoreTests."):
+              if not any(name.startswith(suite) and outcome == "Passed" for name, outcome in results):
+                  sys.exit(f"No passing tests found for {suite}")
+
+          # The deployed SCIM server and its tokens are not part of PR CI.
+          for name, outcome in results:
+              if outcome == "NotExecuted" and name.startswith("NexusAuth.Host.IntegrationTests.ScimContainerApiTests."):
+                  print(f"Skipped external SCIM test: {name}")
+              elif outcome != "Passed":
+                  sys.exit(f"Unexpected result: {name} ({outcome})")
+          PY
+
+  deployment:
+    name: Deployment / configuration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s tests/deployment
+
+  dotnet-demo:
+    name: .NET / demo/Demo.sln
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet build demo/Demo.sln --configuration Release
+      - run: dotnet test demo/Demo.sln --configuration Release --no-build
+
+  dashboard:
+    name: Dashboard / lint and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: admin/src/NexusAuth.Workbench.Dashboard
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - run: npm install --global pnpm@11.10.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run lint
+      - run: pnpm run build
+
+  demo-web:
+    name: Demo.Web / test and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: demo/src/Demo.Web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm test
+      - run: npm run build

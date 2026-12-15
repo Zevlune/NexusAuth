@@ -27,6 +27,7 @@ public sealed class WorkbenchApiCompositionTests : IClassFixture<WebApplicationF
     public WorkbenchApiCompositionTests(WebApplicationFactory<WorkbenchApiModule> factory)
     {
         this.factory = factory.WithWebHostBuilder(builder => builder.UseEnvironment("Testing")
+            .UseTestDatabasePlaceholder()
             .UseSetting("Auth:Authority", "https://issuer.example.test")
             .UseSetting("Auth:ClientSecret", "test-only-client-secret")
             .UseSetting("Swagger:Enabled", "true"));
@@ -131,6 +132,7 @@ public sealed class WorkbenchApiCompositionTests : IClassFixture<WebApplicationF
             .WithWebHostBuilder(builder =>
             {
                 builder.UseEnvironment("Production")
+                    .UseTestDatabasePlaceholder()
                     .UseSetting("Auth:Authority", "https://issuer.example.test")
                     .UseSetting("Auth:ClientSecret", "test-only-client-secret");
                 builder.ConfigureServices(services =>

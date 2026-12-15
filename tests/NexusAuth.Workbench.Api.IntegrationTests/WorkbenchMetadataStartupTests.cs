@@ -70,6 +70,7 @@ public sealed class WorkbenchMetadataStartupTests
         new WebApplicationFactory<WorkbenchApiModule>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Testing")
+                .UseTestDatabasePlaceholder()
                 .UseSetting("Auth:Authority", "https://issuer.example.test")
                 .UseSetting("Auth:ClientId", "workbench")
                 .UseSetting("Auth:ClientSecret", "test-only-secret")

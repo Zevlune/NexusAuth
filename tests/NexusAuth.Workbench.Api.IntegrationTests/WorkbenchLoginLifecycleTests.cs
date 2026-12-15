@@ -474,6 +474,7 @@ public sealed class WorkbenchLoginLifecycleTests
             factory = new WebApplicationFactory<WorkbenchApiModule>().WithWebHostBuilder(builder =>
             {
                 builder.UseEnvironment("Testing")
+                    .UseTestDatabasePlaceholder()
                     .UseSetting("Auth:Authority", Authority)
                     .UseSetting("Auth:Audience", Audience)
                     .UseSetting("Auth:ClientId", ClientId)
