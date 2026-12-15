@@ -179,6 +179,7 @@ public sealed class WorkbenchSecurityDefaultsTests
         return new WebApplicationFactory<WorkbenchApiModule>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Testing")
+                .UseTestDatabasePlaceholder()
                 .UseSetting("Auth:Authority", authority)
                 .UseSetting("Auth:Audience", "nexusauth.workbench.api")
                 .UseSetting("Auth:ClientId", "nexusauth.workbench")

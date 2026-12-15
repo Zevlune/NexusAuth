@@ -20,6 +20,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Demo.Mobile.Backend", "src\
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Demo.Bff.Tests", "tests\Demo.Bff.Tests\Demo.Bff.Tests.csproj", "{9F19A929-8456-4A4B-B3ED-327CD8DF3C58}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Demo.Mobile.Backend.Tests", "tests\Demo.Mobile.Backend.Tests\Demo.Mobile.Backend.Tests.csproj", "{43435A1B-E7C8-4FE4-9499-C54D21654E39}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -54,5 +56,9 @@ Global
 		{9F19A929-8456-4A4B-B3ED-327CD8DF3C58}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{9F19A929-8456-4A4B-B3ED-327CD8DF3C58}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{9F19A929-8456-4A4B-B3ED-327CD8DF3C58}.Release|Any CPU.Build.0 = Release|Any CPU
+		{43435A1B-E7C8-4FE4-9499-C54D21654E39}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{43435A1B-E7C8-4FE4-9499-C54D21654E39}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{43435A1B-E7C8-4FE4-9499-C54D21654E39}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{43435A1B-E7C8-4FE4-9499-C54D21654E39}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal
