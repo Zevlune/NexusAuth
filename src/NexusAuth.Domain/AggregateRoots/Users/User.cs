@@ -12,6 +12,13 @@ public class User : AggregateRootWithIdentity<Guid>
     /// </summary>
     public string? ExternalId { get; private set; }
 
+    /// <summary>
+    /// SCIM credential that owns this provisioned user. Users without an owner
+    /// are invisible to SCIM, including users created by self-service or the
+    /// administration UI.
+    /// </summary>
+    public Guid? ProvisionedByCredentialId { get; private set; }
+
     public string PasswordHash { get; private set; } = default!;
 
     public string? Email { get; private set; }
@@ -91,16 +98,20 @@ public class User : AggregateRootWithIdentity<Guid>
         string? email = null,
         string? phoneNumber = null,
         Gender gender = Gender.Unknown,
-        string? ethnicity = null)
+        string? ethnicity = null,
+        Guid? provisionedByCredentialId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(username);
         ArgumentException.ThrowIfNullOrWhiteSpace(rawPassword);
         ArgumentException.ThrowIfNullOrWhiteSpace(nickname);
+        if (provisionedByCredentialId == Guid.Empty)
+            throw new ArgumentException("The provisioning credential id must not be empty.", nameof(provisionedByCredentialId));
 
         var now = DateTimeOffset.UtcNow;
         var user = new User(Guid.NewGuid())
         {
             Username = username,
+            ProvisionedByCredentialId = provisionedByCredentialId,
             PasswordHash = BCrypt.Net.BCrypt.HashPassword(rawPassword, workFactor: 12),
             Email = email?.ToLowerInvariant(),
             PhoneNumber = phoneNumber,
@@ -183,7 +194,12 @@ public class User : AggregateRootWithIdentity<Guid>
         UpdatedAt = now.ToUniversalTime();
     }
 
-    public void UpdateScimProfile(
+    /// <summary>
+    /// Updates the profile and returns whether either security contact used for
+    /// sign-in or recovery changed. Callers must advance the token epoch and
+    /// revoke refresh tokens and SSO sessions when this returns true.
+    /// </summary>
+    public bool UpdateScimProfile(
         string username,
         string nickname,
         bool isActive,
@@ -207,6 +223,8 @@ public class User : AggregateRootWithIdentity<Guid>
         ArgumentException.ThrowIfNullOrWhiteSpace(username);
         ArgumentException.ThrowIfNullOrWhiteSpace(nickname);
 
+        var previousEmail = Email;
+        var previousPhoneNumber = PhoneNumber;
         Username = username.Trim();
         Nickname = nickname.Trim();
         IsActive = isActive;
@@ -226,6 +244,8 @@ public class User : AggregateRootWithIdentity<Guid>
         Locale = NormalizeNullable(locale);
         Timezone = NormalizeNullable(timezone);
         UpdatedAt = DateTimeOffset.UtcNow;
+        return !string.Equals(previousEmail, Email, StringComparison.Ordinal)
+            || !string.Equals(previousPhoneNumber, PhoneNumber, StringComparison.Ordinal);
     }
 
     public void MarkAsSystemAccount()

@@ -13,6 +13,8 @@ namespace NexusAuth.Host.Filters;
 public sealed class ScimAuthorizeAttribute(string requiredScope)
     : Attribute, IFilterFactory, IOrderedFilter
 {
+    public const string CredentialIdItemKey = "NexusAuth.Scim.CredentialId";
+
     public bool IsReusable => false;
 
     public int Order => int.MinValue + 100;
@@ -33,16 +35,24 @@ public sealed class ScimAuthorizeAttribute(string requiredScope)
         {
             var authorization = context.HttpContext.Request.Headers.Authorization.ToString();
             var hasBearer = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase);
-            var result = hasBearer
-                ? await credentialService.AuthorizeAsync(
+            var authentication = hasBearer
+                ? await credentialService.AuthenticateAsync(
                     authorization[7..].Trim(),
                     requiredScope,
                     context.HttpContext.RequestAborted)
-                : ScimCredentialValidationResult.InvalidToken;
+                : new ScimCredentialAuthorization(ScimCredentialValidationResult.InvalidToken);
 
-            if (result == ScimCredentialValidationResult.Granted)
+            if (authentication.Result == ScimCredentialValidationResult.Granted
+                && authentication.CredentialId is { } credentialId
+                && credentialId != Guid.Empty)
+            {
+                context.HttpContext.Items[CredentialIdItemKey] = credentialId;
                 return;
+            }
 
+            var result = authentication.Result == ScimCredentialValidationResult.Granted
+                ? ScimCredentialValidationResult.InvalidToken
+                : authentication.Result;
             var forbidden = result == ScimCredentialValidationResult.InsufficientScope;
             var statusCode = forbidden ? StatusCodes.Status403Forbidden : StatusCodes.Status401Unauthorized;
             context.HttpContext.Response.Headers.WWWAuthenticate = forbidden

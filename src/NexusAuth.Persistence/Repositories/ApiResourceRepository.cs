@@ -173,6 +173,36 @@ public class ApiResourceRepository : EfCoreAggregateRootRepository<ApiResource, 
                             clock_timestamp())
                     WHERE allowed_scopes ? {resource.Audience};
                     """, ct);
+
+                // Authorization grants store scope as a space-delimited string,
+                // so clean them by exact token inside the same transaction.
+                await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE nexusauth.refresh_tokens
+                    SET is_revoked = true
+                    WHERE NOT is_revoked
+                      AND {resource.Audience} = ANY (
+                          regexp_split_to_array(btrim(scope), '[[:space:]]+')
+                      );
+
+                    UPDATE nexusauth.authorization_codes
+                    SET is_used = true
+                    WHERE NOT is_used
+                      AND {resource.Audience} = ANY (
+                          regexp_split_to_array(btrim(scope), '[[:space:]]+')
+                      );
+
+                    UPDATE nexusauth.device_authorizations
+                    SET status = 'Denied'
+                    WHERE status IN ('Pending', 'Approved')
+                      AND {resource.Audience} = ANY (
+                          regexp_split_to_array(btrim(scope), '[[:space:]]+')
+                      );
+
+                    DELETE FROM nexusauth.consent_grants
+                    WHERE {resource.Audience} = ANY (
+                        regexp_split_to_array(btrim(scope_normalized), '[[:space:]]+')
+                    );
+                    """, ct);
             }
 
             await dbContext.Set<ClientApiResource>()

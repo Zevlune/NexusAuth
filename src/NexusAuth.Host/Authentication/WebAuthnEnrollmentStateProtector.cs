@@ -9,7 +9,8 @@ public sealed record WebAuthnEnrollmentState(
     Guid UserId,
     DateTimeOffset? TokenInvalidBefore,
     DateTimeOffset ExpiresAt,
-    string? ReturnUrl)
+    string? ReturnUrl,
+    string? TotpFactorState = null)
 {
     public bool IsValidFor(
         Guid userId,
@@ -30,7 +31,7 @@ public sealed record WebAuthnEnrollmentState(
 /// <summary>使用 ASP.NET Core Data Protection 签名并限时保护建档状态。</summary>
 public class WebAuthnEnrollmentStateProtector : IWebAuthnEnrollmentStateProtector
 {
-    private const string Purpose = "WebAuthnNexusAuth.PasskeyEnrollment.v2";
+    private const string Purpose = "WebAuthnNexusAuth.PasskeyEnrollment.v3";
     private readonly ITimeLimitedDataProtector _protector;
 
     public WebAuthnEnrollmentStateProtector(IDataProtectionProvider provider)
@@ -56,11 +57,15 @@ public class WebAuthnEnrollmentStateProtector : IWebAuthnEnrollmentStateProtecto
             if (!root.TryGetProperty(nameof(WebAuthnEnrollmentState.UserId), out _)
                 || !root.TryGetProperty(nameof(WebAuthnEnrollmentState.TokenInvalidBefore), out _)
                 || !root.TryGetProperty(nameof(WebAuthnEnrollmentState.ExpiresAt), out _)
-                || !root.TryGetProperty(nameof(WebAuthnEnrollmentState.ReturnUrl), out _))
+                || !root.TryGetProperty(nameof(WebAuthnEnrollmentState.ReturnUrl), out _)
+                || !root.TryGetProperty(nameof(WebAuthnEnrollmentState.TotpFactorState), out _))
                 return false;
 
             state = root.Deserialize<WebAuthnEnrollmentState>();
-            return state is not null && state.UserId != Guid.Empty && state.ExpiresAt != default;
+            return state is not null
+                && state.UserId != Guid.Empty
+                && state.ExpiresAt != default
+                && !string.IsNullOrWhiteSpace(state.TotpFactorState);
         }
         catch (CryptographicException)
         {

@@ -215,20 +215,61 @@ public sealed class AccountSecurityPageTests
         using var harness = new Harness();
         using var client = harness.CreateClient();
 
-        var response = await PostAsync(client, "/account/two-factor?handler=Confirm", "/account/two-factor",
-            new()
-            {
-                ["ProtectedEnrollmentSecret"] = Harness.ServerProtectedSecret,
-                ["OtpAuthUri"] = "javascript:alert(1)",
-                ["EnrollmentSecret"] = "ATTACKERSECRET",
-                ["Code"] = "000000",
-            });
+        var beginPage = await BeginEnrollmentAsync(client);
+        var response = await PostFormAsync(client, "/account/two-factor?handler=Confirm", beginPage, new()
+        {
+            ["EnrollmentAuthorization"] = ExtractHiddenInput(beginPage, "EnrollmentAuthorization"),
+            ["ProtectedEnrollmentSecret"] = Harness.ServerProtectedSecret,
+            ["OtpAuthUri"] = "javascript:alert(1)",
+            ["EnrollmentSecret"] = "ATTACKERSECRET",
+            ["Code"] = "000000",
+        });
 
         var page = WebUtility.HtmlDecode(await response.Content.ReadAsStringAsync());
+        Assert.Contains("本次登记授权有效至", page);
         Assert.DoesNotContain("javascript:alert(1)", page);
         Assert.DoesNotContain("ATTACKERSECRET", page);
         Assert.Contains(Harness.ServerOtpauthUri, page);
         Assert.Contains(Harness.ServerManualKey, page);
+    }
+
+    [Fact]
+    public async Task Pending_authenticator_enrollment_is_rejected_when_another_totp_appears()
+    {
+        using var harness = new Harness();
+        using var client = harness.CreateClient();
+        var beginPage = await BeginEnrollmentAsync(client);
+        harness.TotpEnabled = true;
+
+        var response = await PostFormAsync(client, "/account/two-factor?handler=Confirm", beginPage, new()
+        {
+            ["EnrollmentAuthorization"] = ExtractHiddenInput(beginPage, "EnrollmentAuthorization"),
+            ["ProtectedEnrollmentSecret"] = Harness.ServerProtectedSecret,
+            ["Code"] = "123456",
+        });
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("登记授权已过期或账号安全状态已变化",
+            WebUtility.HtmlDecode(await response.Content.ReadAsStringAsync()));
+        Assert.Equal(0, harness.ConfirmCalls);
+    }
+
+    [Fact]
+    public async Task Authenticator_confirmation_requires_the_signed_enrollment_authorization()
+    {
+        using var harness = new Harness();
+        using var client = harness.CreateClient();
+
+        var response = await PostAsync(client, "/account/two-factor?handler=Confirm", "/account/two-factor", new()
+        {
+            ["ProtectedEnrollmentSecret"] = Harness.ServerProtectedSecret,
+            ["Code"] = "123456",
+        });
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("登记授权已过期或账号安全状态已变化",
+            WebUtility.HtmlDecode(await response.Content.ReadAsStringAsync()));
+        Assert.Equal(0, harness.ConfirmCalls);
     }
 
     [Fact]
@@ -403,6 +444,27 @@ public sealed class AccountSecurityPageTests
         return await client.PostAsync(path, new FormUrlEncodedContent(form));
     }
 
+    private static async Task<string> BeginEnrollmentAsync(HttpClient client)
+    {
+        var page = await client.GetStringAsync("/account/two-factor");
+        var response = await PostFormAsync(client, "/account/two-factor?handler=Begin", page, new()
+        {
+            ["CurrentPassword"] = "correct",
+        });
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadAsStringAsync();
+    }
+
+    private static async Task<HttpResponseMessage> PostFormAsync(
+        HttpClient client,
+        string path,
+        string formHtml,
+        Dictionary<string, string> form)
+    {
+        form["__RequestVerificationToken"] = ExtractHiddenInput(formHtml, "__RequestVerificationToken");
+        return await client.PostAsync(path, new FormUrlEncodedContent(form));
+    }
+
     private static string ExtractHiddenInput(string html, string name)
     {
         var match = Regex.Match(html, $"<input[^>]*name=\"{Regex.Escape(name)}\"[^>]*value=\"(?<value>[^\"]*)\"", RegexOptions.IgnoreCase);
@@ -481,6 +543,7 @@ public sealed class AccountSecurityPageTests
                                     ? new TotpEnrollment(Guid.NewGuid(), ServerProtectedSecret, ServerManualKey, ServerOtpauthUri)
                                     : null;
                             case nameof(ITotpService.ConfirmEnrollmentAsync):
+                                ConfirmCalls++;
                                 return false;
                             case nameof(ITotpService.DisableAsync):
                                 Disables++;
@@ -545,6 +608,7 @@ public sealed class AccountSecurityPageTests
         public int TotpValidations { get; private set; }
         public int RecoveryRedemptions { get; private set; }
         public int Enrollments { get; private set; }
+        public int ConfirmCalls { get; private set; }
         public int Disables { get; private set; }
         public int PasswordChanges { get; private set; }
         public int SignIns { get; private set; }

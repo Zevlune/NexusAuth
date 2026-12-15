@@ -14,10 +14,20 @@ internal static class TotpEnrollmentFlow
         ILoginFlowStateProtector protector, CancellationToken ct)
     {
         var enrollment = await totp.BeginEnrollmentAsync(user.Id, ct);
-        var lifetime = TimeSpan.FromMinutes(options.PendingStateLifetimeMinutes);
+        var issuedAt = DateTimeOffset.UtcNow;
+        var configuredLifetime = TimeSpan.FromMinutes(options.PendingStateLifetimeMinutes);
+        var pendingLifetime = enrollment.ExpiresAt is { } enrollmentExpiresAt
+            ? enrollmentExpiresAt - issuedAt
+            : configuredLifetime;
+        var lifetime = pendingLifetime < configuredLifetime ? pendingLifetime : configuredLifetime;
+        if (lifetime <= TimeSpan.Zero)
+            throw new InvalidOperationException("The authenticator enrollment has already expired. Start again.");
+
+        var expiresAt = issuedAt.Add(lifetime);
+        var factorState = TotpFactorState.Capture(await totp.GetCredentialsAsync(user.Id, ct));
         var state = new PendingLoginFlowState(user.Id, user.Username, returnUrl, rememberMe,
-            DateTimeOffset.UtcNow.ToUnixTimeSeconds(), methods, enrollment.ProtectedSecret,
-            user.TokenInvalidBefore?.UtcTicks ?? 0);
+            issuedAt.ToUnixTimeSeconds(), methods, enrollment.ProtectedSecret,
+            user.TokenInvalidBefore?.UtcTicks ?? 0, expiresAt.UtcTicks, factorState);
         context.Response.Cookies.Append(CookieName, protector.Protect(state, lifetime), new CookieOptions
         {
             HttpOnly = true, Secure = context.Request.IsHttps, SameSite = SameSiteMode.Strict,

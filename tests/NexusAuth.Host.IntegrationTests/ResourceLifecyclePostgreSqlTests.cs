@@ -1,5 +1,7 @@
+using System.Data.Common;
 using Luck.Framework.UnitOfWorks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using NexusAuth.Domain.AggregateRoots.ApiResources;
 using NexusAuth.Domain.AggregateRoots.OAuthClients;
 using NexusAuth.Domain.AggregateRoots.Users;
@@ -90,6 +92,258 @@ public sealed class ResourceLifecyclePostgreSqlTests
             .ToList();
         Assert.DoesNotContain(audience, scopesAfterRecreate);
         Assert.False(await context.ClientApiResources.AnyAsync(value => value.ApiResourceId == replacement.Id));
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Deleting_a_resource_revokes_matching_authorization_records_without_touching_other_audiences(bool _)
+    {
+        await using var context = CreateContext();
+        await using var transaction = await context.Database.BeginTransactionAsync();
+
+        var suffix = Guid.NewGuid().ToString("N");
+        var audience = $"resource-{suffix}.api";
+        var nearAudience = $"{audience}.other";
+        var resource = ApiResource.Create($"resource-{suffix}", "Resource", audience);
+        var client = OAuthClient.Create(
+            $"client-{suffix}",
+            "Resource client",
+            allowedScopes: [OidcScopes.OpenId, audience, nearAudience]);
+        var userId = Guid.NewGuid();
+        var targetRefresh = RefreshToken.Create(
+            client.ClientId,
+            userId,
+            $"{OidcScopes.OpenId}   {audience}").Entity;
+        var unrelatedRefresh = RefreshToken.Create(
+            client.ClientId,
+            userId,
+            $"{OidcScopes.OpenId} {nearAudience}").Entity;
+        var targetCode = AuthorizationCode.Create(
+            client.ClientId,
+            userId,
+            "https://client.example.test/callback",
+            $"{OidcScopes.OpenId} {audience}").Entity;
+        var unrelatedCode = AuthorizationCode.Create(
+            client.ClientId,
+            userId,
+            "https://client.example.test/callback",
+            $"{OidcScopes.OpenId} {nearAudience}").Entity;
+        var targetPendingDevice = DeviceAuthorization.Create(
+            client.ClientId,
+            $"{OidcScopes.OpenId} {audience}").Entity;
+        var targetApprovedDevice = DeviceAuthorization.Create(
+            client.ClientId,
+            audience).Entity;
+        targetApprovedDevice.Approve(userId);
+        var unrelatedDevice = DeviceAuthorization.Create(
+            client.ClientId,
+            $"{OidcScopes.OpenId} {nearAudience}").Entity;
+        var targetConsent = ConsentGrant.Create(
+            userId,
+            client.ClientId,
+            $"{OidcScopes.OpenId} {OidcScopes.Profile} {audience}",
+            claims: null);
+        var unrelatedConsent = ConsentGrant.Create(
+            userId,
+            client.ClientId,
+            $"{OidcScopes.OpenId} {nearAudience}",
+            claims: null);
+        var standardConsent = ConsentGrant.Create(
+            userId,
+            client.ClientId,
+            OidcScopes.OpenId,
+            claims: null);
+
+        context.AddRange(
+            resource,
+            client,
+            targetRefresh,
+            unrelatedRefresh,
+            targetCode,
+            unrelatedCode,
+            targetPendingDevice,
+            targetApprovedDevice,
+            unrelatedDevice,
+            targetConsent,
+            unrelatedConsent,
+            standardConsent);
+        context.Add(ClientApiResource.Create(client.Id, resource.Id));
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        var persistedResource = await context.ApiResources.SingleAsync(value => value.Id == resource.Id);
+        await new ApiResourceRepository(new TestUnitOfWork(context)).DeleteAsync(persistedResource);
+        context.ChangeTracker.Clear();
+
+        Assert.False(await context.ApiResources.AnyAsync(value => value.Id == resource.Id));
+        Assert.False(await context.ClientApiResources.AnyAsync(value => value.ApiResourceId == resource.Id));
+
+        var storedClient = await context.OAuthClients
+            .AsNoTracking()
+            .SingleAsync(value => value.Id == client.Id);
+        Assert.DoesNotContain(audience, storedClient.AllowedScopes);
+        Assert.Contains(nearAudience, storedClient.AllowedScopes);
+        Assert.Contains(OidcScopes.OpenId, storedClient.AllowedScopes);
+
+        var refreshStates = await context.RefreshTokens
+            .AsNoTracking()
+            .Where(value => value.Id == targetRefresh.Id || value.Id == unrelatedRefresh.Id)
+            .ToDictionaryAsync(value => value.Id, value => value.IsRevoked);
+        Assert.True(refreshStates[targetRefresh.Id]);
+        Assert.False(refreshStates[unrelatedRefresh.Id]);
+
+        var codeStates = await context.AuthorizationCodes
+            .AsNoTracking()
+            .Where(value => value.Id == targetCode.Id || value.Id == unrelatedCode.Id)
+            .ToDictionaryAsync(value => value.Id, value => value.IsUsed);
+        Assert.True(codeStates[targetCode.Id]);
+        Assert.False(codeStates[unrelatedCode.Id]);
+
+        var deviceStates = await context.DeviceAuthorizations
+            .AsNoTracking()
+            .Where(value => value.Id == targetPendingDevice.Id
+                || value.Id == targetApprovedDevice.Id
+                || value.Id == unrelatedDevice.Id)
+            .ToDictionaryAsync(value => value.Id, value => value.Status);
+        Assert.Equal(DeviceAuthorizationStatus.Denied, deviceStates[targetPendingDevice.Id]);
+        Assert.Equal(DeviceAuthorizationStatus.Denied, deviceStates[targetApprovedDevice.Id]);
+        Assert.Equal(DeviceAuthorizationStatus.Pending, deviceStates[unrelatedDevice.Id]);
+
+        var remainingConsentIds = await context.Set<ConsentGrant>()
+            .AsNoTracking()
+            .Where(value => value.Id == targetConsent.Id
+                || value.Id == unrelatedConsent.Id
+                || value.Id == standardConsent.Id)
+            .Select(value => value.Id)
+            .ToListAsync();
+        Assert.DoesNotContain(targetConsent.Id, remainingConsentIds);
+        Assert.Contains(unrelatedConsent.Id, remainingConsentIds);
+        Assert.Contains(standardConsent.Id, remainingConsentIds);
+
+        var replacement = ApiResource.Create($"replacement-{suffix}", "Replacement", audience);
+        context.Add(replacement);
+        var clientForReassignment = await context.OAuthClients.SingleAsync(value => value.Id == client.Id);
+        clientForReassignment.Update(allowedScopes: [.. clientForReassignment.AllowedScopes, audience]);
+        context.Add(ClientApiResource.Create(client.Id, replacement.Id));
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        Assert.True(await context.ApiResources.AnyAsync(value => value.Id == replacement.Id));
+        Assert.True(await context.ClientApiResources.AnyAsync(value =>
+            value.ClientId == client.Id && value.ApiResourceId == replacement.Id));
+        Assert.Contains(
+            audience,
+            (await context.OAuthClients.AsNoTracking().SingleAsync(value => value.Id == client.Id)).AllowedScopes);
+        Assert.True((await context.RefreshTokens
+            .AsNoTracking()
+            .SingleAsync(value => value.Id == targetRefresh.Id)).IsRevoked);
+        Assert.False(await context.Set<ConsentGrant>().AnyAsync(value => value.Id == targetConsent.Id));
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task A_failed_resource_delete_rolls_back_scope_and_authorization_cleanup(bool _)
+    {
+        var suffix = Guid.NewGuid().ToString("N");
+        var audience = $"rollback-{suffix}.api";
+        var resource = ApiResource.Create($"rollback-{suffix}", "Rollback resource", audience);
+        var client = OAuthClient.Create(
+            $"rollback-client-{suffix}",
+            "Rollback client",
+            allowedScopes: [OidcScopes.OpenId, audience]);
+        var userId = Guid.NewGuid();
+        var refreshToken = RefreshToken.Create(
+            client.ClientId,
+            userId,
+            $"{OidcScopes.OpenId} {audience}").Entity;
+        var authorizationCode = AuthorizationCode.Create(
+            client.ClientId,
+            userId,
+            "https://client.example.test/callback",
+            audience).Entity;
+        var deviceAuthorization = DeviceAuthorization.Create(client.ClientId, audience).Entity;
+        var consentGrant = ConsentGrant.Create(
+            userId,
+            client.ClientId,
+            $"{OidcScopes.OpenId} {audience}",
+            claims: null);
+
+        await using (var setupContext = CreateContext())
+        {
+            setupContext.AddRange(
+                resource,
+                client,
+                refreshToken,
+                authorizationCode,
+                deviceAuthorization,
+                consentGrant);
+            setupContext.Add(ClientApiResource.Create(client.Id, resource.Id));
+            await setupContext.SaveChangesAsync();
+        }
+
+        try
+        {
+            await using (var deleteContext = CreateContext(new ResourceDeleteFailureInterceptor()))
+            {
+                var persistedResource = await deleteContext.ApiResources
+                    .SingleAsync(value => value.Id == resource.Id);
+                var exception = await Assert.ThrowsAsync<DbUpdateException>(() =>
+                    new ApiResourceRepository(new TestUnitOfWork(deleteContext))
+                        .DeleteAsync(persistedResource));
+                var inner = Assert.IsType<InvalidOperationException>(exception.InnerException);
+                Assert.Contains("forced resource delete failure", inner.Message);
+            }
+
+            await using var verificationContext = CreateContext();
+            Assert.True(await verificationContext.ApiResources.AnyAsync(value => value.Id == resource.Id));
+            Assert.True(await verificationContext.ClientApiResources.AnyAsync(value =>
+                value.ClientId == client.Id && value.ApiResourceId == resource.Id));
+
+            var storedClient = await verificationContext.OAuthClients
+                .AsNoTracking()
+                .SingleAsync(value => value.Id == client.Id);
+            Assert.Contains(audience, storedClient.AllowedScopes);
+            Assert.False((await verificationContext.RefreshTokens
+                .AsNoTracking()
+                .SingleAsync(value => value.Id == refreshToken.Id)).IsRevoked);
+            Assert.False((await verificationContext.AuthorizationCodes
+                .AsNoTracking()
+                .SingleAsync(value => value.Id == authorizationCode.Id)).IsUsed);
+            Assert.Equal(
+                DeviceAuthorizationStatus.Pending,
+                (await verificationContext.DeviceAuthorizations
+                    .AsNoTracking()
+                    .SingleAsync(value => value.Id == deviceAuthorization.Id)).Status);
+            Assert.True(await verificationContext.Set<ConsentGrant>()
+                .AnyAsync(value => value.Id == consentGrant.Id));
+        }
+        finally
+        {
+            await using var cleanupContext = CreateContext();
+            await cleanupContext.Set<ConsentGrant>()
+                .Where(value => value.Id == consentGrant.Id)
+                .ExecuteDeleteAsync();
+            await cleanupContext.DeviceAuthorizations
+                .Where(value => value.Id == deviceAuthorization.Id)
+                .ExecuteDeleteAsync();
+            await cleanupContext.AuthorizationCodes
+                .Where(value => value.Id == authorizationCode.Id)
+                .ExecuteDeleteAsync();
+            await cleanupContext.RefreshTokens
+                .Where(value => value.Id == refreshToken.Id)
+                .ExecuteDeleteAsync();
+            await cleanupContext.ClientApiResources
+                .Where(value => value.ClientId == client.Id || value.ApiResourceId == resource.Id)
+                .ExecuteDeleteAsync();
+            await cleanupContext.OAuthClients
+                .Where(value => value.Id == client.Id)
+                .ExecuteDeleteAsync();
+            await cleanupContext.ApiResources
+                .Where(value => value.Id == resource.Id)
+                .ExecuteDeleteAsync();
+        }
     }
 
     [PostgreSqlTheory]
@@ -320,7 +574,7 @@ public sealed class ResourceLifecyclePostgreSqlTests
         Assert.True(await context.ApiResources.AnyAsync(value => value.Id == resource.Id));
     }
 
-    private static AuthDbContext CreateContext()
+    private static AuthDbContext CreateContext(DbCommandInterceptor? interceptor = null)
     {
         var connection = Environment.GetEnvironmentVariable(PostgreSqlTimestampTests.ConnectionVariable)
             ?? throw new InvalidOperationException(
@@ -333,9 +587,12 @@ public sealed class ResourceLifecyclePostgreSqlTests
                 "Resource lifecycle regressions require a local database ending in _utc_regression.");
         }
 
-        return new AuthDbContext(new DbContextOptionsBuilder<AuthDbContext>()
-            .UseNpgsql(connection)
-            .Options);
+        var options = new DbContextOptionsBuilder<AuthDbContext>()
+            .UseNpgsql(connection);
+        if (interceptor is not null)
+            options.AddInterceptors(interceptor);
+
+        return new AuthDbContext(options.Options);
     }
 
     private static async Task<ApiResource> CreateLegacyResourceAsync(
@@ -389,5 +646,60 @@ public sealed class ResourceLifecyclePostgreSqlTests
         public ILuckDbContext GetLuckDbContext() => context;
 
         public Task<int> CommitAsync(CancellationToken ct = default) => context.SaveChangesAsync(ct);
+    }
+
+    private sealed class ResourceDeleteFailureInterceptor : DbCommandInterceptor
+    {
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result)
+        {
+            if (ShouldFail(command))
+                throw new InvalidOperationException("forced resource delete failure");
+
+            return base.ReaderExecuting(command, eventData, result);
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (ShouldFail(command))
+                throw new InvalidOperationException("forced resource delete failure");
+
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        public override InterceptionResult<int> NonQueryExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result)
+        {
+            if (ShouldFail(command))
+                throw new InvalidOperationException("forced resource delete failure");
+
+            return base.NonQueryExecuting(command, eventData, result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (ShouldFail(command))
+                throw new InvalidOperationException("forced resource delete failure");
+
+            return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        private static bool ShouldFail(DbCommand command)
+        {
+            return command.CommandText.Contains("DELETE FROM", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains("nexusauth.api_resources", StringComparison.OrdinalIgnoreCase);
+        }
     }
 }

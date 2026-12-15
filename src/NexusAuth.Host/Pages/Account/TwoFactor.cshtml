@@ -40,8 +40,13 @@
         <div class="password-notice">
             在身份验证器中手动输入密钥 <strong>@Model.EnrollmentSecret</strong>，或在移动设备上打开下面的配置链接，然后输入生成的六位代码。
             <a href="@Model.OtpAuthUri">打开身份验证器</a>
+            @if (Model.EnrollmentExpiresAt is { } expiresAt)
+            {
+                <span>本次登记授权有效至 @expiresAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")。</span>
+            }
         </div>
         <form class="password-form" method="post" asp-page-handler="Confirm">
+            <input type="hidden" asp-for="EnrollmentAuthorization" />
             <input type="hidden" asp-for="ProtectedEnrollmentSecret" />
             <div class="field"><label class="field-label" asp-for="Code">动态验证码</label><div class="field-content"><input class="password-input" asp-for="Code" autocomplete="one-time-code" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="000000" required /></div></div>
             <div class="form-actions"><button class="primary-button" type="submit">确认绑定</button><a class="action-note" href="/account/two-factor">取消</a></div>

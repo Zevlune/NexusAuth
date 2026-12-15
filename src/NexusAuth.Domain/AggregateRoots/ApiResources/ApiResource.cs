@@ -61,13 +61,14 @@ public class ApiResource : AggregateRootWithIdentity<Guid>
         bool? isActive = null)
     {
         if (!string.IsNullOrWhiteSpace(audience))
+        {
             ValidateAudience(audience);
+            if (!string.Equals(audience, Audience, StringComparison.Ordinal))
+                throw new InvalidOperationException("API resource audience cannot be changed after creation.");
+        }
 
         if (!string.IsNullOrWhiteSpace(displayName))
             DisplayName = displayName;
-
-        if (!string.IsNullOrWhiteSpace(audience))
-            Audience = audience;
 
         if (displayName is not null || audience is not null || description is not null)
             Description = description;

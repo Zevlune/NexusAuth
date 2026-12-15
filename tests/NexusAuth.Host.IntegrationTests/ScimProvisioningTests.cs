@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
+using NexusAuth.Host.Filters;
 using System.Linq.Expressions;
 using System.Net;
 using System.Net.Http.Headers;
@@ -5,6 +8,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Luck.DDD.Domain.Repositories;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -23,12 +27,14 @@ public sealed class ScimProvisioningTests : IClassFixture<ScimProvisioningFactor
 {
     private const string ReadWriteToken = "integration-read-write-token";
     private const string ReadOnlyToken = "integration-read-only-token";
+    private const string SecondReadWriteToken = TestScimCredentialService.SecondReadWriteToken;
     private readonly ScimProvisioningFactory factory;
 
     public ScimProvisioningTests(ScimProvisioningFactory factory)
     {
         this.factory = factory;
         factory.Users.Reset();
+        factory.Audit.Messages.Clear();
     }
 
     [Fact]
@@ -74,6 +80,12 @@ public sealed class ScimProvisioningTests : IClassFixture<ScimProvisioningFactor
         Assert.Equal(HttpStatusCode.Created, createResponse.StatusCode);
         using var created = await AssertScimResponseAsync(createResponse, "urn:ietf:params:scim:schemas:core:2.0:User");
         var userId = created.RootElement.GetProperty("id").GetGuid();
+        var audit = Assert.Single(factory.Audit.Messages);
+        Assert.Contains(TestScimCredentialService.ReadWriteCredentialId.ToString(), audit);
+        Assert.Contains(userId.ToString(), audit);
+        Assert.Contains("201", audit);
+        Assert.DoesNotContain("alice", audit);
+        Assert.DoesNotContain(ReadWriteToken, audit);
         var createEtag = Assert.Single(createResponse.Headers.ETag is null ? [] : new[] { createResponse.Headers.ETag.Tag });
         Assert.Equal("idp-alice", created.RootElement.GetProperty("externalId").GetString());
 
@@ -133,6 +145,105 @@ public sealed class ScimProvisioningTests : IClassFixture<ScimProvisioningFactor
     }
 
     [Fact]
+    public async Task Scim_credentials_only_see_and_modify_users_they_provisioned()
+    {
+        using var firstClient = factory.CreateClient();
+        UseBearer(firstClient, ReadWriteToken);
+        using var secondClient = factory.CreateClient();
+        UseBearer(secondClient, SecondReadWriteToken);
+        var local = User.Create("local.user", "password-for-fixture", "Local User", "local@example.test");
+        await factory.Users.AddAsync(local);
+
+        var firstResponse = await PostUserAsync(firstClient, "first.user", "shared-external", "first@example.test");
+        Assert.Equal(HttpStatusCode.Created, firstResponse.StatusCode);
+        using var firstDocument = await AssertScimResponseAsync(firstResponse, "urn:ietf:params:scim:schemas:core:2.0:User");
+        var firstId = firstDocument.RootElement.GetProperty("id").GetGuid();
+        var firstEtag = firstResponse.Headers.ETag!.Tag;
+
+        var secondResponse = await PostUserAsync(secondClient, "second.user", "shared-external", "second@example.test");
+        Assert.Equal(HttpStatusCode.Created, secondResponse.StatusCode);
+        using var secondDocument = await AssertScimResponseAsync(secondResponse, "urn:ietf:params:scim:schemas:core:2.0:User");
+        var secondId = secondDocument.RootElement.GetProperty("id").GetGuid();
+
+        var duplicate = await PostUserAsync(secondClient, "duplicate.user", "shared-external", "duplicate@example.test");
+        Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
+        using (var duplicateDocument = await AssertScimResponseAsync(duplicate, "urn:ietf:params:scim:api:messages:2.0:Error"))
+            Assert.Equal("uniqueness", duplicateDocument.RootElement.GetProperty("scimType").GetString());
+
+        using (var list = await AssertScimResponseAsync(
+                   await firstClient.GetAsync("/scim/v2/Users"),
+                   "urn:ietf:params:scim:api:messages:2.0:ListResponse"))
+        {
+            Assert.Equal(1, list.RootElement.GetProperty("totalResults").GetInt32());
+            Assert.Equal(firstId, list.RootElement.GetProperty("resources")[0].GetProperty("id").GetGuid());
+        }
+
+        using (var filtered = await AssertScimResponseAsync(
+                   await firstClient.GetAsync("/scim/v2/Users?filter=externalId%20eq%20%22shared-external%22"),
+                   "urn:ietf:params:scim:api:messages:2.0:ListResponse"))
+            Assert.Equal(firstId, filtered.RootElement.GetProperty("resources")[0].GetProperty("id").GetGuid());
+
+        Assert.Equal(HttpStatusCode.NotFound, (await firstClient.GetAsync($"/scim/v2/Users/{secondId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await firstClient.GetAsync($"/scim/v2/Users/{local.Id}")).StatusCode);
+
+        var crossScopePatch = await PatchAsync(firstClient, secondId, "\"1\"",
+            """{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"title","value":"Taken over"}]}""");
+        Assert.Equal(HttpStatusCode.NotFound, crossScopePatch.StatusCode);
+        Assert.Null(factory.Users.Users.Single(user => user.Id == secondId).Title);
+
+        using (var crossScopeDelete = ScimRequest(HttpMethod.Delete, $"/scim/v2/Users/{secondId}", null))
+        {
+            crossScopeDelete.Headers.TryAddWithoutValidation("If-Match", "\"1\"");
+            Assert.Equal(HttpStatusCode.NotFound, (await firstClient.SendAsync(crossScopeDelete)).StatusCode);
+        }
+        Assert.Contains(factory.Users.Users, user => user.Id == secondId);
+
+        var first = factory.Users.Users.Single(user => user.Id == firstId);
+        var second = factory.Users.Users.Single(user => user.Id == secondId);
+        Assert.Equal(TestScimCredentialService.ReadWriteCredentialId, first.ProvisionedByCredentialId);
+        Assert.Equal(TestScimCredentialService.SecondReadWriteCredentialId, second.ProvisionedByCredentialId);
+        Assert.Null(local.ProvisionedByCredentialId);
+        Assert.NotEqual("\"1\"", firstEtag);
+    }
+
+    [Fact]
+    public async Task Scim_etag_tracks_the_database_concurrency_version()
+    {
+        using var client = factory.CreateClient();
+        UseBearer(client, ReadWriteToken);
+        var createResponse = await PostUserAsync(client, "version.user", "version-external");
+        using var created = await AssertScimResponseAsync(createResponse, "urn:ietf:params:scim:schemas:core:2.0:User");
+        var userId = created.RootElement.GetProperty("id").GetGuid();
+        var createEtag = createResponse.Headers.ETag!.Tag;
+        Assert.Equal(createEtag, created.RootElement.GetProperty("meta").GetProperty("version").GetString());
+
+        var patchResponse = await PatchAsync(client, userId, createEtag,
+            """{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"title","value":"Engineer"}]}""");
+        patchResponse.EnsureSuccessStatusCode();
+        Assert.NotEqual(createEtag, patchResponse.Headers.ETag!.Tag);
+    }
+
+    [Fact]
+    public async Task Scim_optimistic_concurrency_conflict_returns_412_without_overwriting_stored_state()
+    {
+        using var client = factory.CreateClient();
+        UseBearer(client, ReadWriteToken);
+        var createResponse = await PostUserAsync(client, "conflict.user", "conflict-external");
+        using var created = await AssertScimResponseAsync(createResponse, "urn:ietf:params:scim:schemas:core:2.0:User");
+        var userId = created.RootElement.GetProperty("id").GetGuid();
+        var createEtag = createResponse.Headers.ETag!.Tag;
+
+        factory.Users.FailNextUpdateWithConcurrency = true;
+        var response = await PatchAsync(client, userId, createEtag,
+            """{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"title","value":"Stale update"}]}""");
+
+        Assert.Equal(HttpStatusCode.PreconditionFailed, response.StatusCode);
+        var stored = Assert.Single(factory.Users.Users, user => user.Id == userId);
+        Assert.Null(stored.Title);
+        Assert.Equal(createEtag, $"\"{stored.Version}\"");
+    }
+
+    [Fact]
     public async Task Stale_etag_rejects_patch_without_changing_the_user()
     {
         using var client = factory.CreateClient();
@@ -189,6 +300,16 @@ public sealed class ScimProvisioningTests : IClassFixture<ScimProvisioningFactor
 public sealed class ScimProvisioningFactory : SyntheticHostWebApplicationFactory
 {
     public InMemoryScimUserRepository Users { get; } = new();
+    public AuditLogger Audit { get; } = new();
+
+    public sealed class AuditLogger : ILogger<ScimWriteAuditAttribute>
+    {
+        public ConcurrentQueue<string> Messages { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel level) => true;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Messages.Enqueue(formatter(state, exception));
+    }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -204,6 +325,7 @@ public sealed class ScimProvisioningFactory : SyntheticHostWebApplicationFactory
                 services.RemoveAll<ISsoSessionService>();
                 services.RemoveAll<IScimCredentialService>();
                 services.RemoveAll<IScimUserService>();
+                services.AddSingleton<ILogger<ScimWriteAuditAttribute>>(Audit);
                 services.AddSingleton(Users);
                 services.AddSingleton<IUserRepository>(provider => provider.GetRequiredService<InMemoryScimUserRepository>());
                 services.AddSingleton(NoOpProxy.Create<IRefreshTokenRepository>());
@@ -219,6 +341,9 @@ public sealed class InMemoryScimUserRepository : IUserRepository
     private readonly List<User> users = [];
     private readonly object gate = new();
     private readonly HashSet<Guid> pendingPrecisionRoundTrip = [];
+    private uint versionSequence = 1000;
+
+    public bool FailNextUpdateWithConcurrency { get; set; }
 
     public IReadOnlyList<User> Users
     {
@@ -231,6 +356,8 @@ public sealed class InMemoryScimUserRepository : IUserRepository
         {
             users.Clear();
             pendingPrecisionRoundTrip.Clear();
+            versionSequence = 1000;
+            FailNextUpdateWithConcurrency = false;
         }
     }
 
@@ -239,6 +366,10 @@ public sealed class InMemoryScimUserRepository : IUserRepository
 
     public Task<User?> FindByExternalIdAsync(string externalId, CancellationToken ct = default) =>
         Task.FromResult<User?>(Snapshot().FirstOrDefault(user => user.ExternalId == externalId.Trim()));
+
+    public Task<User?> FindScimByExternalIdAsync(Guid provisionedByCredentialId, string externalId, CancellationToken ct = default) =>
+        Task.FromResult<User?>(Snapshot().FirstOrDefault(user =>
+            user.ProvisionedByCredentialId == provisionedByCredentialId && user.ExternalId == externalId.Trim()));
 
     public Task<User?> FindByEmailAsync(string email, CancellationToken ct = default) =>
         Task.FromResult<User?>(Snapshot().FirstOrDefault(user => user.Email == email.ToLowerInvariant()));
@@ -253,7 +384,7 @@ public sealed class InMemoryScimUserRepository : IUserRepository
             var user = users.FirstOrDefault(item => item.Id == id);
             if (user is not null && pendingPrecisionRoundTrip.Remove(id))
                 TruncateUpdatedAtToPostgresPrecision(user);
-            return Task.FromResult<User?>(user);
+            return Task.FromResult<User?>(FailNextUpdateWithConcurrency && user is not null ? Clone(user) : user);
         }
     }
 
@@ -272,6 +403,20 @@ public sealed class InMemoryScimUserRepository : IUserRepository
         return Task.FromResult(((IReadOnlyList<User>)filtered.Skip(startIndex - 1).Take(count).ToArray(), filtered.Length));
     }
 
+    public Task<(IReadOnlyList<User> Items, int Total)> GetScimPagedAsync(Guid provisionedByCredentialId,
+        string? userName, string? externalId, bool? isActive, string? email, int startIndex, int count,
+        CancellationToken ct = default)
+    {
+        var query = Snapshot().Where(user =>
+            user.ProvisionedByCredentialId == provisionedByCredentialId && !user.IsSystemAccount);
+        if (!string.IsNullOrWhiteSpace(userName)) query = query.Where(user => user.Username == userName);
+        if (!string.IsNullOrWhiteSpace(externalId)) query = query.Where(user => user.ExternalId == externalId);
+        if (isActive.HasValue) query = query.Where(user => user.IsActive == isActive.Value);
+        if (!string.IsNullOrWhiteSpace(email)) query = query.Where(user => user.Email == email.ToLowerInvariant());
+        var filtered = query.ToArray();
+        return Task.FromResult(((IReadOnlyList<User>)filtered.Skip(startIndex - 1).Take(count).ToArray(), filtered.Length));
+    }
+
     public Task<(IReadOnlyList<User> Items, int Total)> GetAdminPagedAsync(string? keyword, bool? isActive,
         int page, int pageSize, CancellationToken ct = default) => throw new NotSupportedException();
 
@@ -280,12 +425,25 @@ public sealed class InMemoryScimUserRepository : IUserRepository
         lock (gate)
         {
             users.Add(user);
+            SetVersion(user, ++versionSequence);
             pendingPrecisionRoundTrip.Add(user.Id);
         }
         return Task.CompletedTask;
     }
 
-    public Task UpdateAsync(User user, CancellationToken ct = default) => Task.CompletedTask;
+    public Task UpdateAsync(User user, CancellationToken ct = default)
+    {
+        lock (gate)
+        {
+            if (FailNextUpdateWithConcurrency)
+            {
+                FailNextUpdateWithConcurrency = false;
+                return Task.FromException(new DbUpdateConcurrencyException("Simulated concurrent SCIM update."));
+            }
+            SetVersion(user, ++versionSequence);
+        }
+        return Task.CompletedTask;
+    }
 
     public Task DeleteAsync(User user, CancellationToken ct = default)
     {
@@ -310,7 +468,7 @@ public sealed class InMemoryScimUserRepository : IUserRepository
     public IQueryable<User> FindAll(Expression<Func<User, bool>> predicate) => Snapshot().AsQueryable().Where(predicate);
     public void Attach(User entity) { }
     public void Add(User entity) => AddAsync(entity).GetAwaiter().GetResult();
-    public void Update(User entity) { }
+    public void Update(User entity) => throw new InvalidOperationException("SCIM updates must persist tracked changes through UpdateAsync.");
     public void Remove(User entity) => DeleteAsync(entity).GetAwaiter().GetResult();
 
     private User[] Snapshot()
@@ -323,22 +481,40 @@ public sealed class InMemoryScimUserRepository : IUserRepository
         var ticks = user.UpdatedAt.UtcTicks - user.UpdatedAt.UtcTicks % TimeSpan.TicksPerMicrosecond;
         typeof(User).GetProperty(nameof(User.UpdatedAt))!.SetValue(user, new DateTimeOffset(ticks, TimeSpan.Zero));
     }
+
+    private static void SetVersion(User user, uint version) =>
+        typeof(User).GetProperty(nameof(User.Version))!.SetValue(user, version);
+
+    private static User Clone(User user) =>
+        (User)typeof(object)
+            .GetMethod("MemberwiseClone", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(user, null)!;
 }
 
 public sealed class TestScimCredentialService : IScimCredentialService
 {
-    public Task<bool> ValidateAsync(string rawToken, string requiredScope, CancellationToken ct = default) =>
-        Task.FromResult(rawToken == "integration-read-write-token" ||
-            rawToken == "integration-read-only-token" && requiredScope == "scim:read");
+    public const string SecondReadWriteToken = "integration-second-read-write-token";
+    public static readonly Guid ReadWriteCredentialId = Guid.Parse("10000000-0000-0000-0000-000000000001");
+    public static readonly Guid ReadOnlyCredentialId = Guid.Parse("10000000-0000-0000-0000-000000000002");
+    public static readonly Guid SecondReadWriteCredentialId = Guid.Parse("10000000-0000-0000-0000-000000000003");
 
-    public Task<ScimCredentialValidationResult> AuthorizeAsync(string rawToken, string requiredScope, CancellationToken ct = default) =>
+    public async Task<bool> ValidateAsync(string rawToken, string requiredScope, CancellationToken ct = default) =>
+        (await AuthenticateAsync(rawToken, requiredScope, ct)).Result == ScimCredentialValidationResult.Granted;
+
+    public async Task<ScimCredentialValidationResult> AuthorizeAsync(string rawToken, string requiredScope, CancellationToken ct = default) =>
+        (await AuthenticateAsync(rawToken, requiredScope, ct)).Result;
+
+    public Task<ScimCredentialAuthorization> AuthenticateAsync(string rawToken, string requiredScope, CancellationToken ct = default) =>
         Task.FromResult(rawToken switch
         {
-            "integration-read-write-token" => ScimCredentialValidationResult.Granted,
+            "integration-read-write-token" => new ScimCredentialAuthorization(
+                ScimCredentialValidationResult.Granted, ReadWriteCredentialId),
+            SecondReadWriteToken when requiredScope is "scim:read" or "scim:write" => new ScimCredentialAuthorization(
+                ScimCredentialValidationResult.Granted, SecondReadWriteCredentialId),
             "integration-read-only-token" => requiredScope == "scim:read"
-                ? ScimCredentialValidationResult.Granted
-                : ScimCredentialValidationResult.InsufficientScope,
-            _ => ScimCredentialValidationResult.InvalidToken,
+                ? new ScimCredentialAuthorization(ScimCredentialValidationResult.Granted, ReadOnlyCredentialId)
+                : new ScimCredentialAuthorization(ScimCredentialValidationResult.InsufficientScope),
+            _ => new ScimCredentialAuthorization(ScimCredentialValidationResult.InvalidToken),
         });
 
     public Task<ScimCredentialCreated> CreateAsync(string name, IReadOnlyCollection<string>? scopes,

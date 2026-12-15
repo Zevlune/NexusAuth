@@ -19,4 +19,20 @@ public sealed class ApiResourceAudienceTests
         Assert.Equal("orders.api", resource.Audience);
         Assert.Equal("Resource", resource.DisplayName);
     }
+
+    [Fact]
+    public void Resource_audience_is_immutable_after_creation()
+    {
+        var resource = ApiResource.Create("resource", "Resource", "orders.api");
+
+        var exception = Assert.Throws<InvalidOperationException>(() =>
+            resource.Update(displayName: "Changed", audience: "billing.api"));
+
+        Assert.Contains("cannot be changed", exception.Message);
+        Assert.Equal("orders.api", resource.Audience);
+        Assert.Equal("Resource", resource.DisplayName);
+
+        resource.Update(displayName: "Changed", audience: "orders.api");
+        Assert.Equal("Changed", resource.DisplayName);
+    }
 }

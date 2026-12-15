@@ -152,6 +152,28 @@ public sealed class LoginFlowTests
     }
 
     [Fact]
+    public void Pending_totp_authorization_uses_an_explicit_deadline_and_factor_state()
+    {
+        var now = new DateTimeOffset(2030, 1, 2, 12, 34, 56, TimeSpan.Zero);
+        var deadline = now.AddMinutes(5);
+        var state = new PendingLoginFlowState(
+            Guid.NewGuid(),
+            "alice",
+            null,
+            false,
+            now.ToUnixTimeSeconds(),
+            EnrollmentProtectedSecret: "protected-test-secret",
+            TokenEpoch: 0,
+            EnrollmentExpiresAtUtcTicks: deadline.UtcTicks,
+            EnrollmentFactorState: TotpFactorState.Capture(Array.Empty<Guid>()));
+
+        Assert.True(state.IsEnrollmentAuthorizationValid(deadline.AddTicks(-1)));
+        Assert.False(state.IsEnrollmentAuthorizationValid(deadline));
+        Assert.False((state with { EnrollmentFactorState = null })
+            .IsEnrollmentAuthorizationValid(now));
+    }
+
+    [Fact]
     public void Slider_captcha_accepts_the_target_once_and_rejects_replay()
     {
         var protector = new SliderCaptchaChallengeProtector(new EphemeralDataProtectionProvider());

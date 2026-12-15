@@ -9,4 +9,5 @@ public sealed record TotpEnrollment(
     Guid CredentialId,
     string ProtectedSecret,
     string ManualEntryKey,
-    string OtpauthUri);
+    string OtpauthUri,
+    DateTimeOffset? ExpiresAt = null);

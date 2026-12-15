@@ -44,7 +44,8 @@ public sealed class PasskeysModel(
                 verified.UserId,
                 verified.TokenInvalidBefore,
                 expiresAt,
-                "/account/passkeys"),
+                "/account/passkeys",
+                verified.TotpFactorState),
             expiresAt - issuedAt);
         return RedirectToPage("/Account/PasskeyEnrollment", new { token });
     }
@@ -90,6 +91,9 @@ public sealed class PasskeysModel(
     private async Task<VerifiedIdentity?> VerifyIdentityAsync(CancellationToken ct)
     {
         var current = await users.FindByIdAsync(UserId, ct);
+        var credentialsBefore = await totp.GetCredentialsAsync(UserId, ct);
+        var factorStateBefore = TotpFactorState.Capture(credentialsBefore);
+        var totpEnabled = credentialsBefore.Any(credential => credential.IsEnabled);
         var verified = current is null || string.IsNullOrWhiteSpace(CurrentPassword)
             ? null : await users.ValidateCredentialsAsync(current.Username, CurrentPassword, ct);
         CurrentPassword = string.Empty;
@@ -104,7 +108,7 @@ public sealed class PasskeysModel(
         // TOTP validation can reload the tracked user with a newer epoch.
         var verifiedUserId = verified.Id;
         var verifiedTokenInvalidBefore = verified.TokenInvalidBefore;
-        var valid = !await totp.IsEnabledAsync(UserId, ct) || await totp.ValidateAsync(UserId, TotpCode, ct);
+        var valid = !totpEnabled || await totp.ValidateAsync(UserId, TotpCode, ct);
         TotpCode = string.Empty;
         ModelState.Remove(nameof(TotpCode));
         if (!valid)
@@ -113,14 +117,22 @@ public sealed class PasskeysModel(
             return null;
         }
 
-        var account = await users.FindByIdAsync(verifiedUserId, ct);
-        if (account is not { IsActive: true })
+        var factorStateAfter = TotpFactorState.Capture(await totp.GetCredentialsAsync(UserId, ct));
+        if (!string.Equals(factorStateBefore, factorStateAfter, StringComparison.Ordinal))
         {
-            ErrorMessage = "账号当前不可用，请稍后重试。";
+            ErrorMessage = "账号的第二因子在验证期间发生变化，请重新验证后再添加 Passkey。";
             return null;
         }
 
-        return new VerifiedIdentity(verifiedUserId, verifiedTokenInvalidBefore);
+        var account = await users.FindByIdAsync(verifiedUserId, ct);
+        if (account is not { IsActive: true }
+            || account.TokenInvalidBefore?.UtcTicks != verifiedTokenInvalidBefore?.UtcTicks)
+        {
+            ErrorMessage = "账号当前不可用或安全状态已变化，请稍后重试。";
+            return null;
+        }
+
+        return new VerifiedIdentity(verifiedUserId, verifiedTokenInvalidBefore, factorStateAfter);
     }
 
     private async Task LoadAsync(CancellationToken ct)
@@ -136,5 +148,8 @@ public sealed class PasskeysModel(
         return Page();
     }
 
-    private sealed record VerifiedIdentity(Guid UserId, DateTimeOffset? TokenInvalidBefore);
+    private sealed record VerifiedIdentity(
+        Guid UserId,
+        DateTimeOffset? TokenInvalidBefore,
+        string TotpFactorState);
 }

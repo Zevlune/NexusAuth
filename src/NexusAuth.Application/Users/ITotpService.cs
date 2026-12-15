@@ -28,6 +28,18 @@ public interface ITotpService : IScopedDependency
         long? expectedTokenEpoch = null,
         CancellationToken ct = default);
 
+    /// <summary>
+    /// Enables a pending authenticator only when the enabled TOTP set still
+    /// matches the state that was authorized by the current user proof.
+    /// </summary>
+    Task<bool> ConfirmEnrollmentAsync(
+        Guid userId,
+        string protectedSecret,
+        string code,
+        long? expectedTokenEpoch,
+        string? expectedTotpFactorState,
+        CancellationToken ct);
+
     Task<bool> IsEnabledAsync(Guid userId, CancellationToken ct = default);
 
     /// <summary>

@@ -41,11 +41,11 @@ public sealed class RegisterModel(
     [StringLength(64, MinimumLength = 2, ErrorMessage = "用户名长度应为 2 到 64 个字符。")]
     public string Nickname { get; set; } = string.Empty;
 
+    // Retained only so an older posted form does not fail binding. Self-service
+    // registration deliberately ignores this value until ownership is verified
+    // through the authenticated account email flow.
     [BindProperty]
-    [Required(ErrorMessage = "请输入邮箱地址。")]
-    [EmailAddress(ErrorMessage = "请输入有效的邮箱地址。")]
-    [StringLength(256, ErrorMessage = "邮箱地址不能超过 256 个字符。")]
-    public string Email { get; set; } = string.Empty;
+    public string? Email { get; set; }
 
     [BindProperty]
     [Required(ErrorMessage = "请输入密码。")]
@@ -140,7 +140,7 @@ public sealed class RegisterModel(
                 Username.Trim(),
                 Password,
                 Nickname.Trim(),
-                Email.Trim(),
+                email: null,
                 ct: ct);
 
             var user = await userService.FindByIdAsync(userId, ct)
@@ -174,7 +174,8 @@ public sealed class RegisterModel(
                     user.Id,
                     user.TokenInvalidBefore,
                     expiresAt,
-                    ReturnUrl),
+                    ReturnUrl,
+                    TotpFactorState.Capture(await totpService.GetCredentialsAsync(user.Id, ct))),
                 expiresAt - issuedAt);
             return RedirectToPage("/Account/PasskeyEnrollment", new { token = enrollmentToken });
         }

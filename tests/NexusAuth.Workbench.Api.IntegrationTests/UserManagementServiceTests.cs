@@ -199,10 +199,13 @@ public sealed class UserManagementServiceTests
         Assert.Contains(harness.Calls, call => call.Source == "users" && call.Method.Name == nameof(IUserRepository.UpdateAsync));
     }
 
-    [Fact]
-    public async Task RevokeTokensAsync_preserves_active_status_and_revokes_refresh_and_sessions()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RevokeTokensAsync_preserves_active_status_and_revokes_refresh_and_sessions(bool system)
     {
         var user = User.Create("active", "pw-for-fixture", "Active");
+        if (system) user.MarkAsSystemAccount();
         var harness = new Harness();
         harness.Register(user);
         var before = DateTimeOffset.UtcNow;
@@ -279,7 +282,6 @@ public sealed class UserManagementServiceTests
     [InlineData(nameof(IUserManagementService.UpdateStatusAsync))]
     [InlineData(nameof(IUserManagementService.ResetPasswordAsync))]
     [InlineData(nameof(IUserManagementService.DeleteAsync))]
-    [InlineData(nameof(IUserManagementService.RevokeTokensAsync))]
     public async Task Protected_system_users_are_never_mutated(string operation)
     {
         var system = User.Create("system", "pw-for-fixture", "System");

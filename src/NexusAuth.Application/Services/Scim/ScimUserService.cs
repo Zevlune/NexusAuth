@@ -11,30 +11,39 @@ public class ScimUserService(
 {
     private const int MaximumPageSize = 200;
 
-    public async Task<ScimUser?> FindAsync(Guid id, CancellationToken ct = default)
+    public async Task<ScimUser?> FindAsync(Guid credentialId, Guid id, CancellationToken ct = default)
     {
+        RequireCredentialId(credentialId);
         var user = await userRepository.FindByIdAsync(id, ct);
-        // 中文注释：系统账号（管理员）不通过 SCIM 暴露，视同不存在；列表查询由仓储同样排除。
-        return user is null || user.IsSystemAccount ? null : Map(user);
+        // 中文注释：非本凭据开通的账号、未绑定开通凭据的本地账号和系统账号均视同不存在。
+        return user is not null && IsOwnedBy(user, credentialId) && !user.IsSystemAccount ? Map(user) : null;
     }
 
-    public async Task<ScimUserList> ListAsync(string? filter, int startIndex, int count, CancellationToken ct = default)
+    public async Task<ScimUserList> ListAsync(Guid credentialId, string? filter, int startIndex, int count, CancellationToken ct = default)
     {
+        RequireCredentialId(credentialId);
         var criteria = ParseFilter(filter);
         startIndex = Math.Max(1, startIndex);
         count = Math.Clamp(count, 0, MaximumPageSize);
         var (items, total) = await userRepository.GetScimPagedAsync(
-            criteria.UserName, criteria.ExternalId, criteria.Active, criteria.Email, startIndex, count, ct);
+            credentialId, criteria.UserName, criteria.ExternalId, criteria.Active, criteria.Email, startIndex, count, ct);
         return new ScimUserList(total, startIndex, items.Select(Map).ToArray());
     }
 
-    public async Task<ScimUser> CreateAsync(ScimUserInput input, CancellationToken ct = default)
+    public async Task<ScimUser> CreateAsync(Guid credentialId, ScimUserInput input, CancellationToken ct = default)
     {
+        RequireCredentialId(credentialId);
         var next = Normalize(input);
         var username = Required(next.UserName, "userName");
         Validate(next);
-        await EnsureUniqueAsync(next, null, ct);
-        var user = User.Create(username, Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)), username, next.Email, next.PhoneNumber);
+        await EnsureUniqueAsync(credentialId, next, null, ct);
+        var user = User.Create(
+            username,
+            Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)),
+            username,
+            next.Email,
+            next.PhoneNumber,
+            provisionedByCredentialId: credentialId);
         Apply(user, next, username, next.Active ?? true);
         await userRepository.AddAsync(user, ct);
         return Map(user);
@@ -44,28 +53,28 @@ public class ScimUserService(
     /// Replaces a user. Returns null when the user does not exist; throws
     /// <see cref="ScimOperationException"/> for system accounts (403) and ETag mismatches (412).
     /// </summary>
-    public async Task<ScimUser?> ReplaceAsync(Guid id, ScimUserInput input, string? expectedVersion, CancellationToken ct = default)
+    public async Task<ScimUser?> ReplaceAsync(Guid credentialId, Guid id, ScimUserInput input, string? expectedVersion, CancellationToken ct = default)
     {
-        var user = await FindMutableUserAsync(id, expectedVersion, ct);
+        var user = await FindMutableUserAsync(credentialId, id, expectedVersion, ct);
         if (user is null) return null;
         var next = Normalize(input);
         // 中文注释：PUT 省略 active 时保留当前状态，避免把已禁用的用户重新启用。
-        return await SaveAsync(user, next with { Active = next.Active ?? user.IsActive }, ct);
+        return await SaveAsync(credentialId, user, next with { Active = next.Active ?? user.IsActive }, ct);
     }
 
-    public async Task<ScimUser?> PatchAsync(Guid id, IReadOnlyList<ScimPatchOperation> operations, string? expectedVersion, CancellationToken ct = default)
+    public async Task<ScimUser?> PatchAsync(Guid credentialId, Guid id, IReadOnlyList<ScimPatchOperation> operations, string? expectedVersion, CancellationToken ct = default)
     {
-        var user = await FindMutableUserAsync(id, expectedVersion, ct);
+        var user = await FindMutableUserAsync(credentialId, id, expectedVersion, ct);
         if (user is null) return null;
         var next = ToInput(user);
         foreach (var operation in operations)
             next = ApplyPatch(next, operation);
-        return await SaveAsync(user, Normalize(next), ct);
+        return await SaveAsync(credentialId, user, Normalize(next), ct);
     }
 
-    public async Task<bool> DeleteAsync(Guid id, string? expectedVersion, CancellationToken ct = default)
+    public async Task<bool> DeleteAsync(Guid credentialId, Guid id, string? expectedVersion, CancellationToken ct = default)
     {
-        var user = await FindMutableUserAsync(id, expectedVersion, ct);
+        var user = await FindMutableUserAsync(credentialId, id, expectedVersion, ct);
         if (user is null) return false;
 
         // 中文注释：与 Workbench 删除顺序一致，先持久化禁用和令牌失效，部分失败也不会留下可用账号。
@@ -79,27 +88,27 @@ public class ScimUserService(
         return true;
     }
 
-    private async Task<User?> FindMutableUserAsync(Guid id, string? expectedVersion, CancellationToken ct)
+    private async Task<User?> FindMutableUserAsync(Guid credentialId, Guid id, string? expectedVersion, CancellationToken ct)
     {
+        RequireCredentialId(credentialId);
         var user = await userRepository.FindByIdAsync(id, ct);
         if (user is null) return null;
         if (user.IsSystemAccount)
             throw ScimOperationException.Forbidden("System accounts cannot be modified or deleted through SCIM.");
+        if (!IsOwnedBy(user, credentialId)) return null;
         if (!MatchesVersion(user, expectedVersion))
             throw ScimOperationException.PreconditionFailed();
         return user;
     }
 
-    private async Task<ScimUser> SaveAsync(User user, ScimUserInput next, CancellationToken ct)
+    private async Task<ScimUser> SaveAsync(Guid credentialId, User user, ScimUserInput next, CancellationToken ct)
     {
         var username = Required(next.UserName, "userName");
         Validate(next);
-        await EnsureUniqueAsync(next, user.Id, ct);
+        await EnsureUniqueAsync(credentialId, next, user.Id, ct);
 
-        // 中文注释：邮箱/手机号可用于找回密码和登录，变更时与自助换绑邮箱一致：令牌失效并撤销会话与刷新令牌。
-        var contactChanged = !string.Equals(user.Email, next.Email, StringComparison.Ordinal)
-            || !string.Equals(user.PhoneNumber, next.PhoneNumber, StringComparison.Ordinal);
-        Apply(user, next, username, next.Active ?? user.IsActive);
+        // 中文注释：邮箱/手机号用于登录或恢复；实际变化时与管理员、自助换绑执行同一失效策略。
+        var contactChanged = Apply(user, next, username, next.Active ?? user.IsActive);
         var revokeSessions = !user.IsActive || contactChanged;
         if (revokeSessions)
             user.InvalidateTokens(DateTimeOffset.UtcNow);
@@ -109,13 +118,13 @@ public class ScimUserService(
         return Map(user);
     }
 
-    private async Task EnsureUniqueAsync(ScimUserInput input, Guid? currentId, CancellationToken ct)
+    private async Task EnsureUniqueAsync(Guid credentialId, ScimUserInput input, Guid? currentId, CancellationToken ct)
     {
         var sameUsername = await userRepository.FindByUsernameAsync(input.UserName!, ct);
         if (sameUsername is not null && sameUsername.Id != currentId) throw ScimOperationException.Uniqueness("userName already exists.");
         if (input.ExternalId is not null)
         {
-            var sameExternalId = await userRepository.FindByExternalIdAsync(input.ExternalId, ct);
+            var sameExternalId = await userRepository.FindScimByExternalIdAsync(credentialId, input.ExternalId, ct);
             if (sameExternalId is not null && sameExternalId.Id != currentId) throw ScimOperationException.Uniqueness("externalId already exists for this provisioning connection.");
         }
         if (input.Email is not null)
@@ -130,7 +139,7 @@ public class ScimUserService(
         }
     }
 
-    private static void Apply(User user, ScimUserInput input, string username, bool isActive) => user.UpdateScimProfile(
+    private static bool Apply(User user, ScimUserInput input, string username, bool isActive) => user.UpdateScimProfile(
         username, input.GivenName ?? input.FamilyName ?? username, isActive, input.ExternalId, input.Email, input.PhoneNumber,
         input.GivenName, input.FamilyName, input.MiddleName, input.HonorificPrefix, input.HonorificSuffix, input.ProfileUrl,
         input.Title, input.UserType, input.PreferredLanguage, input.Locale, input.Timezone);
@@ -188,16 +197,26 @@ public class ScimUserService(
 
     private static ScimUser Map(User user) => new(user.Id, user.Username, user.ExternalId, user.IsActive, user.Email, user.PhoneNumber,
         user.GivenName, user.FamilyName, user.MiddleName, user.HonorificPrefix, user.HonorificSuffix, user.ProfileUrl, user.Title,
-        user.UserType, user.PreferredLanguage, user.Locale, user.Timezone, user.CreatedAt, user.UpdatedAt);
+        user.UserType, user.PreferredLanguage, user.Locale, user.Timezone, user.CreatedAt, user.UpdatedAt, user.Version);
 
-    public static string Version(ScimUser user) => Version(user.UpdatedAt);
-    private static bool MatchesVersion(User user, string? expected) => string.IsNullOrWhiteSpace(expected) || expected == "*" || expected == Version(user.UpdatedAt);
-    private static string Version(DateTimeOffset updatedAt)
+    public static string Version(ScimUser user) => Version(user.Version);
+    private static bool MatchesVersion(User user, string? expected)
     {
-        var postgresTicks = updatedAt.UtcTicks - updatedAt.UtcTicks % TimeSpan.TicksPerMicrosecond;
-        return $"\"{postgresTicks}\"";
+        if (string.IsNullOrWhiteSpace(expected) || string.Equals(expected.Trim(), "*", StringComparison.Ordinal))
+            return true;
+        var current = Version(user.Version);
+        return expected.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(candidate => string.Equals(candidate, current, StringComparison.Ordinal));
     }
+    private static string Version(uint version) => $"\"{version}\"";
     private static string Required(string? value, string name) => !string.IsNullOrWhiteSpace(value) ? value.Trim() : throw new ArgumentException($"{name} is required.");
+    private static bool IsOwnedBy(User? user, Guid credentialId) =>
+        user?.ProvisionedByCredentialId == credentialId;
+    private static void RequireCredentialId(Guid credentialId)
+    {
+        if (credentialId == Guid.Empty)
+            throw new ArgumentException("An authenticated SCIM credential is required.", nameof(credentialId));
+    }
 
     private static (string? UserName, string? ExternalId, bool? Active, string? Email) ParseFilter(string? filter)
     {
