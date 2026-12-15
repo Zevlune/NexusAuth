@@ -80,7 +80,18 @@ public static class NexusAuthEndpoints
 
         // 会话操作只要求已登录，不受应用默认授权策略（例如管理员权限）限制。
         group.MapPost("/logout", LogoutAsync)
-            .RequireAuthorization(new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
+            .RequireAuthorization(new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build())
+            .AddEndpointFilter(async (invocation, next) =>
+            {
+                var validator = invocation.HttpContext.RequestServices
+                    .GetRequiredService<INexusAuthBrowserRequestValidator>();
+                if (validator.IsAllowed(invocation.HttpContext))
+                    return await next(invocation);
+
+                return Results.Json(
+                    new { error = "invalid_request_origin" },
+                    statusCode: StatusCodes.Status403Forbidden);
+            });
 
         if (options.MapCurrentUser)
             group.MapGet("/me", static (ClaimsPrincipal user) => user.Identity?.IsAuthenticated == true
@@ -151,8 +162,14 @@ public static class NexusAuthEndpoints
         var client = services.GetRequiredService<INexusAuthTokenClient>();
         var logger = Logger(context);
 
-        // Bearer 调用撤销本次 Access Token；浏览器调用同时清理 Cookie 和 Provider 会话。
-        var bearerRequest = setup.EnableBearer && context.Request.Headers.ContainsKey("Authorization");
+        // 仅实际由 Bearer 方案认证的主体走 Bearer 语义；仅出现 Authorization 头不构成豁免。
+        var bearerRequest = setup.EnableBearer
+            && context.User.Identities.Any(identity =>
+                identity.IsAuthenticated
+                && string.Equals(
+                    identity.AuthenticationType,
+                    setup.BearerScheme,
+                    StringComparison.Ordinal));
         var scheme = bearerRequest ? setup.BearerScheme : setup.CookieScheme;
         var logoutUrl = string.Empty;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);

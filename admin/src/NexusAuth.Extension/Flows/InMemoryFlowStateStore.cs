@@ -9,10 +9,12 @@ public sealed class InMemoryFlowStateStore : IFlowStateStore, IDisposable
 {
     private readonly Dictionary<string, InMemoryFlowStateStoreEntry> entries = new(StringComparer.Ordinal);
     private readonly SortedDictionary<DateTimeOffset, HashSet<string>> expiryIndex = new();
+    private readonly Dictionary<string, int> sourceCounts = new(StringComparer.Ordinal);
     private readonly object gate = new();
     private readonly TimeProvider clock;
     private readonly TimeSpan lifetime;
     private readonly int capacity;
+    private readonly int perSourceCapacity;
     private readonly ITimer cleanupTimer;
 
     /// <summary>Creates a bounded store whose timer is owned by the DI container.</summary>
@@ -25,6 +27,7 @@ public sealed class InMemoryFlowStateStore : IFlowStateStore, IDisposable
 
         var settings = options.Value;
         if (settings.Capacity is < 1 or > 100_000
+            || settings.PerSourceCapacity is < 1 or > 100_000
             || settings.Lifetime <= TimeSpan.Zero
             || settings.Lifetime > TimeSpan.FromHours(1))
         {
@@ -36,6 +39,7 @@ public sealed class InMemoryFlowStateStore : IFlowStateStore, IDisposable
         clock = timeProvider;
         lifetime = settings.Lifetime;
         capacity = settings.Capacity;
+        perSourceCapacity = settings.PerSourceCapacity;
         cleanupTimer = clock.CreateTimer(
             _ => Cleanup(),
             null,
@@ -57,12 +61,18 @@ public sealed class InMemoryFlowStateStore : IFlowStateStore, IDisposable
             CleanupExpired(now);
             if (entries.Count >= capacity)
                 throw new FlowStateCapacityExceededException();
+            if (!string.IsNullOrEmpty(flowState.SourceKey)
+                && sourceCounts.GetValueOrDefault(flowState.SourceKey) >= perSourceCapacity)
+            {
+                throw new FlowStateCapacityExceededException();
+            }
 
             var expiresAt = now + lifetime;
             if (!entries.TryAdd(state, new InMemoryFlowStateStoreEntry(flowState, expiresAt)))
                 throw new InvalidOperationException("Login state already exists.");
 
             AddToExpiryIndex(expiresAt, state);
+            IncrementSource(flowState.SourceKey);
         }
 
         return Task.CompletedTask;
@@ -130,7 +140,10 @@ public sealed class InMemoryFlowStateStore : IFlowStateStore, IDisposable
 
             expiryIndex.Remove(expiresAt);
             foreach (var state in states)
-                entries.Remove(state);
+            {
+                if (entries.Remove(state, out var entry))
+                    DecrementSource(entry.State.SourceKey);
+            }
         }
     }
 
@@ -148,12 +161,33 @@ public sealed class InMemoryFlowStateStore : IFlowStateStore, IDisposable
     private void RemoveEntry(string state, InMemoryFlowStateStoreEntry entry)
     {
         entries.Remove(state);
+        DecrementSource(entry.State.SourceKey);
         if (!expiryIndex.TryGetValue(entry.ExpiresAt, out var states))
             return;
 
         states.Remove(state);
         if (states.Count == 0)
             expiryIndex.Remove(entry.ExpiresAt);
+    }
+
+    private void IncrementSource(string? sourceKey)
+    {
+        if (string.IsNullOrEmpty(sourceKey))
+            return;
+
+        sourceCounts[sourceKey] = sourceCounts.GetValueOrDefault(sourceKey) + 1;
+    }
+
+    private void DecrementSource(string? sourceKey)
+    {
+        if (string.IsNullOrEmpty(sourceKey)
+            || !sourceCounts.TryGetValue(sourceKey, out var count))
+            return;
+
+        if (count <= 1)
+            sourceCounts.Remove(sourceKey);
+        else
+            sourceCounts[sourceKey] = count - 1;
     }
 
     private bool TryGetFirstExpiry(

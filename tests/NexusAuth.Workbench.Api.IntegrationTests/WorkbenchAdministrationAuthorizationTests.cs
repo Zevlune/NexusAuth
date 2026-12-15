@@ -40,7 +40,7 @@ public sealed class WorkbenchAdministrationAuthorizationTests(
                 && type != typeof(CurrentIdentityController))
             .ToArray();
 
-        Assert.Equal(8, managementControllers.Length);
+        Assert.Equal(9, managementControllers.Length);
         Assert.All(managementControllers, type =>
         {
             Assert.Empty(type.GetCustomAttributes<AuthorizeAttribute>(inherit: true));
@@ -143,7 +143,9 @@ public sealed class WorkbenchAdministrationAuthorizationTests(
         using var client = fixture.CreateAnonymousClient();
         await client.GetAsync($"/__test/sign-in/{WorkbenchAdministrationAuthorizationFixture.OrdinaryUserId}");
         Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/users")).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await client.PostAsync("/api/auth/logout", null)).StatusCode);
+        using var logout = new HttpRequestMessage(HttpMethod.Post, "/api/auth/logout");
+        logout.Headers.Add("Origin", "https://localhost");
+        Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(logout)).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/auth/me")).StatusCode);
     }
 

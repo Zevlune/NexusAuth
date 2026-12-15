@@ -48,7 +48,14 @@ public sealed class OpenIdConnectFlowState
 
         var flow = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var binding = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        await flows.AddAsync(flow, new FlowState(Hash(binding)), ct).ConfigureAwait(false);
+        var source = NexusAuthSourcePartition.GetKey(
+            context.Connection.RemoteIpAddress);
+        await flows.AddAsync(
+            flow,
+            new FlowState(
+                Hash(binding),
+                SourceKey: Hash("flow-source:" + source)),
+            ct).ConfigureAwait(false);
 
         properties.Items[PropertyKey] = flow;
         var secure = ResolveSecure(context, scheme);

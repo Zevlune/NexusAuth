@@ -41,6 +41,30 @@ public sealed class RedisFlowStateRecordProtectorTests
     }
 
     [Fact]
+    public void Source_quota_key_is_hashed_in_the_prefix_and_encrypted_in_details()
+    {
+        var provider = new EphemeralDataProtectionProvider();
+        var protector = new RedisFlowStateRecordProtector(provider);
+        var flow = new FlowState(
+            "binding",
+            "verifier-value",
+            "nonce-value",
+            "source-key-value");
+
+        var record = protector.Protect(flow);
+
+        Assert.StartsWith(
+            $"v3|{RedisFlowStateRecordProtector.HashBinding("binding")}|"
+            + $"{RedisFlowStateRecordProtector.HashBinding("source-key-value")}|",
+            record);
+        Assert.True(RedisFlowStateRecordProtector.TryGetSourceHash(record, out _));
+        Assert.DoesNotContain("source-key-value", record, StringComparison.Ordinal);
+        Assert.Equal(
+            flow,
+            protector.UnprotectOrBindingOnly(record, "binding"));
+    }
+
+    [Fact]
     public void Raw_binding_hash_is_read_as_a_binding_only_record()
     {
         var provider = new EphemeralDataProtectionProvider();

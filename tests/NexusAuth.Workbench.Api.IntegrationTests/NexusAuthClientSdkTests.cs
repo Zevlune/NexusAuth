@@ -112,6 +112,8 @@ public sealed class NexusAuthClientSdkTests
     [InlineData("Auth:DataProtection:Provider", "FileSystem", "Auth:DataProtection:KeyPath")]
     [InlineData("Auth:Frontend:CallbackPath", "//evil.test", "Auth:Frontend:CallbackPath")]
     [InlineData("Auth:Session:CookieSecurePolicy", "None", "Auth:Session:CookieSecurePolicy")]
+    [InlineData("Auth:BrowserRequests:AllowedOrigins:0", "*", "Auth:BrowserRequests:AllowedOrigins")]
+    [InlineData("Auth:BrowserRequests:AllowedOrigins:0", "https://app.test/path", "Auth:BrowserRequests:AllowedOrigins")]
     public void Invalid_cluster_and_session_configuration_fails_startup(string key, string value, string expected)
     {
         using var provider = BuildProvider(new() { [key] = value });

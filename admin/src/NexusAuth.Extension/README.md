@@ -121,6 +121,15 @@ app.MapNexusAuthEndpoints(); // /api/auth/config、login、logout、me
 - `DataProtection:Provider=None` 表示由应用自行调用 `AddDataProtection()`，适合已有统一密钥管理的项目。
 - 反向代理部署时，`RedirectUri` 使用对外的完整地址，SDK 会把它原样写入授权请求，不依赖节点自身的 Host/Scheme。Cookie 的 Secure 判断依赖 `Request.IsHttps`，TLS 在代理终止时应用需配置 `ForwardedHeaders`。
 
+## 撤销与离线退出
+
+| 路径 | 生效边界 |
+| --- | --- |
+| 浏览器退出 | 请求通过来源校验后清除当前浏览器 Cookie。Provider 不可达时远程撤销可能失败，已复制的票据仍受其到期时间与服务端有效性校验约束。 |
+| Cookie 校验 | 默认每次请求内省。明确失效时清除 Cookie。在刷新窗口之外遇到暂时性网络故障、超时、429 或 5xx 会拒绝当次请求并保留原票据。刷新失败会清除票据。 |
+| Bearer 校验 | `Session:ValidateWithIntrospection` 仅控制 Cookie。通用 Bearer 默认校验 JWT 及客户端，有效期内需要即时撤销的应用应覆盖 `IsActiveAsync` 并在检查不可用时拒绝访问。 |
+| 撤销应用授权 | 已记住的同意与该应用的刷新授权一起撤销。既有短期访问令牌可能持续到其原截止时间。 |
+
 ## 扩展点
 
 `AddNexusAuthClient` 的第二个参数在注册阶段调整方案名称和事件类型：

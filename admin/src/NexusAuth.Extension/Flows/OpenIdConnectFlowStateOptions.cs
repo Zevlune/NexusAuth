@@ -11,4 +11,10 @@ public sealed class OpenIdConnectFlowStateOptions
 
     /// <summary>Maximum number of pending flows; defaults to ten thousand.</summary>
     public int Capacity { get; set; } = 10_000;
+
+    /// <summary>
+    /// Maximum pending flows from one normalized source partition. Sources without
+    /// a remote address share the <c>unknown</c> partition.
+    /// </summary>
+    public int PerSourceCapacity { get; set; } = 100;
 }

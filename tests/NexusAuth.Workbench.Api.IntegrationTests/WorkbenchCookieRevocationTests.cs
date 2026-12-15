@@ -32,6 +32,17 @@ public sealed class WorkbenchCookieRevocationTests
     }
 
     [Fact]
+    public async Task Transient_introspection_outage_denies_request_without_deleting_unexpired_ticket()
+    {
+        using var harness = new Harness { Failure = "exception" };
+        var context = harness.Context(TimeSpan.FromMinutes(10));
+        await harness.Events.ValidatePrincipal(context);
+        Assert.Null(context.Principal);
+        Assert.False(context.ShouldRenew);
+        Assert.Equal(0, harness.SignOutCount);
+    }
+
+    [Fact]
     public async Task Active_unexpired_cookie_remains_usable()
     {
         using var harness = new Harness();

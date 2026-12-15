@@ -48,6 +48,9 @@ public sealed class NexusAuthClientOptions
     /// <summary>浏览器会话配置。</summary>
     public NexusAuthSessionOptions Session { get; set; } = new();
 
+    /// <summary>Cookie 写请求的来源约束。</summary>
+    public NexusAuthBrowserRequestOptions BrowserRequests { get; set; } = new();
+
     /// <summary>前端回调与错误页配置。</summary>
     public NexusAuthFrontendOptions Frontend { get; set; } = new();
 
@@ -74,6 +77,7 @@ public sealed class NexusAuthClientOptions
         Frontend.BaseUri = Frontend.BaseUri?.Trim() ?? string.Empty;
         AllowedBearerClientIds = Distinct(AllowedBearerClientIds);
         ValidAlgorithms = Distinct(ValidAlgorithms);
+        BrowserRequests.AllowedOrigins = Distinct(BrowserRequests.AllowedOrigins);
         if (!string.IsNullOrWhiteSpace(Scope))
         {
             var scopes = Scope.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -89,6 +93,16 @@ public sealed class NexusAuthClientOptions
         .Select(value => value.Trim())
         .Distinct(StringComparer.Ordinal)
         .ToArray();
+}
+
+/// <summary>Controls which explicit browser origins may send Cookie-authenticated writes.</summary>
+public sealed class NexusAuthBrowserRequestOptions
+{
+    /// <summary>
+    /// Additional trusted browser origins. The request's effective origin and
+    /// <see cref="NexusAuthClientOptions.Frontend"/> origin are always accepted.
+    /// </summary>
+    public string[] AllowedOrigins { get; set; } = [];
 }
 
 /// <summary>后台通道发送客户端凭据的方式。</summary>

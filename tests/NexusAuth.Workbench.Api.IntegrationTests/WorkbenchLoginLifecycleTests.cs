@@ -11,7 +11,9 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
@@ -160,6 +162,26 @@ public sealed class WorkbenchLoginLifecycleTests
         Assert.Equal(20, harness.Provider.Discoveries);
     }
 
+    [Fact]
+    public async Task Login_flow_state_has_a_shared_per_source_quota()
+    {
+        using var harness = new Harness(
+            capacity: 100,
+            perSourceCapacity: 1);
+
+        using var first = await harness.Client.SendAsync(
+            LoginRequest("2001:db8:1:2::1"));
+        using var samePrefix = await harness.Client.SendAsync(
+            LoginRequest("2001:db8:1:2::2"));
+        using var otherPrefix = await harness.Client.SendAsync(
+            LoginRequest("2001:db8:1:3::1"));
+
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, samePrefix.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, otherPrefix.StatusCode);
+        Assert.Equal(2, harness.Provider.Discoveries);
+    }
+
     [Theory]
     [InlineData("nonce")]
     [InlineData("issuer")]
@@ -266,6 +288,7 @@ public sealed class WorkbenchLoginLifecycleTests
         harness.Provider.FailRevocation = failRevocation;
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/logout");
         request.Headers.Add("Cookie", sessionCookie);
+        request.Headers.Add("Origin", PostLogoutRedirectUri.TrimEnd('/'));
         using var loggedOut = await harness.Client.SendAsync(request);
 
         Assert.Equal(HttpStatusCode.OK, loggedOut.StatusCode);
@@ -305,6 +328,7 @@ public sealed class WorkbenchLoginLifecycleTests
 
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/logout");
         request.Headers.Add("Cookie", cookie);
+        request.Headers.Add("Origin", PostLogoutRedirectUri.TrimEnd('/'));
         using var response = await harness.Client.SendAsync(request);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -329,6 +353,7 @@ public sealed class WorkbenchLoginLifecycleTests
 
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/logout");
         request.Headers.Add("Cookie", cookie);
+        request.Headers.Add("Origin", PostLogoutRedirectUri.TrimEnd('/'));
         var stopwatch = Stopwatch.StartNew();
         using var response = await harness.Client.SendAsync(request)
             .WaitAsync(TimeSpan.FromSeconds(7));
@@ -453,7 +478,8 @@ public sealed class WorkbenchLoginLifecycleTests
         public Harness(
             int capacity = 10_000,
             bool signOutProvider = true,
-            TimeProvider? clock = null)
+            TimeProvider? clock = null,
+            int perSourceCapacity = 100)
         {
             trustedRsa = RSA.Create(2048);
             untrustedRsa = RSA.Create(2048);
@@ -487,7 +513,13 @@ public sealed class WorkbenchLoginLifecycleTests
                 {
                     services.RemoveAll<INexusAuthTokenClient>();
                     services.AddScoped<INexusAuthTokenClient>(_ => Provider);
-                    services.Configure<OpenIdConnectFlowStateOptions>(options => options.Capacity = capacity);
+                    services.Configure<OpenIdConnectFlowStateOptions>(options =>
+                    {
+                        options.Capacity = capacity;
+                        options.PerSourceCapacity = perSourceCapacity;
+                    });
+                    services.AddSingleton<IStartupFilter>(
+                        new TestRemoteAddressStartupFilter());
                     services.AddSingleton(clock ?? TimeProvider.System);
                     services.AddHttpClient(WorkbenchAuthenticationDefaults.BackchannelHttpClient)
                         .ConfigurePrimaryHttpMessageHandler(() => backchannel);
@@ -586,6 +618,34 @@ public sealed class WorkbenchLoginLifecycleTests
             foreach (var descriptor in descriptors)
                 services.Remove(descriptor);
         }
+    }
+
+    private static HttpRequestMessage LoginRequest(string remoteAddress)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, "/api/auth/login");
+        request.Headers.Add("X-Test-Remote-IP", remoteAddress);
+        return request;
+    }
+
+    private sealed class TestRemoteAddressStartupFilter : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(
+            Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use(async (context, nextMiddleware) =>
+            {
+                if (context.Request.Headers.TryGetValue(
+                        "X-Test-Remote-IP",
+                        out var value)
+                    && IPAddress.TryParse(value.ToString(), out var address))
+                {
+                    context.Connection.RemoteIpAddress = address;
+                }
+
+                await nextMiddleware();
+            });
+            next(app);
+        };
     }
 
     private sealed class ProviderStub(
