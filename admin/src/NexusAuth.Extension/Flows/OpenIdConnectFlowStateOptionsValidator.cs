@@ -24,6 +24,12 @@ internal sealed class OpenIdConnectFlowStateOptionsValidator
             failures.Add("Auth:FlowState Capacity must be between 1 and 100000.");
         }
 
+        if (options.PerSourceCapacity is < 1 or > 100_000)
+        {
+            failures.Add(
+                "Auth:FlowState PerSourceCapacity must be between 1 and 100000.");
+        }
+
         if (options.Lifetime <= TimeSpan.Zero
             || options.Lifetime > TimeSpan.FromHours(1))
         {

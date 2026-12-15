@@ -2,7 +2,7 @@ name: nexusauth-apisix
 
 services:
   apisix:
-    image: apache/apisix:3.11.0-debian
+    image: apache/apisix:3.11.0-debian@sha256:178d1f79c2c39834f50213bf6ace90284f6b985dc8189cc50f3666d9fb1037ad
     environment:
       TZ: Asia/Shanghai
       APISIX_ADMIN_KEY: ${APISIX_ADMIN_KEY:?Set APISIX_ADMIN_KEY to a long random value.}
@@ -27,7 +27,9 @@ services:
     restart: unless-stopped
 
   apisix-etcd:
-    image: quay.io/coreos/etcd:v3.5.17
+    # etcd is reachable only from APISIX on the internal network and has no
+    # host port; APISIX encrypts sensitive plugin fields before writing to it.
+    image: quay.io/coreos/etcd:v3.5.17@sha256:a055da833a7c013b836ed0822e8ec1f99b059658be255ad8d0fcd31b635ae3d6
     command:
       - /usr/local/bin/etcd
       - --name=apisix-etcd

@@ -21,6 +21,7 @@ public sealed class TwoFactorSetupModel(IUserService users, ITotpService totp,
     public IReadOnlyList<string> RecoveryCodes { get; private set; } = [];
     public string? ErrorMessage { get; private set; }
     public string ContinueUrl { get; private set; } = "/account";
+    public DateTimeOffset? EnrollmentExpiresAt { get; private set; }
     public bool SignedIn { get; private set; }
 
     public async Task<IActionResult> OnGetAsync(CancellationToken ct)
@@ -34,8 +35,17 @@ public sealed class TwoFactorSetupModel(IUserService users, ITotpService totp,
         var pending = await LoadAsync(ct);
         if (pending is null) return Restart();
         var (user, flow) = pending.Value;
-        if (!await totp.ConfirmEnrollmentAsync(user.Id, Enrollment!.ProtectedSecret, Code, flow.TokenEpoch, ct))
+        if (!await totp.ConfirmEnrollmentAsync(
+                user.Id,
+                Enrollment!.ProtectedSecret,
+                Code,
+                flow.TokenEpoch,
+                flow.EnrollmentFactorState,
+                ct))
         {
+            if (await LoadAsync(ct) is null)
+                return Restart(flow.ReturnUrl);
+
             Code = string.Empty;
             ModelState.Remove(nameof(Code));
             ErrorMessage = "验证码无效、已使用或账号暂时锁定，请稍后重试。";
@@ -75,18 +85,31 @@ public sealed class TwoFactorSetupModel(IUserService users, ITotpService totp,
     private async Task<(User User, PendingLoginFlowState Flow)?> LoadAsync(CancellationToken ct)
     {
         if (!protector.TryUnprotect(Request.Cookies[TotpEnrollmentFlow.CookieName], out var flow)
-            || flow?.EnrollmentProtectedSecret is null || flow.TokenEpoch is null)
+            || flow is null
+            || !flow.IsEnrollmentAuthorizationValid(DateTimeOffset.UtcNow))
             return null;
         var user = await users.FindByIdAsync(flow.UserId, ct);
         if (user is not { IsActive: true } || user.IsLoginLocked(DateTimeOffset.UtcNow)
             || !policy.CheckUser(user).IsSuccess
             || (user.TokenInvalidBefore?.UtcTicks ?? 0) != flow.TokenEpoch)
             return null;
-        Enrollment = await totp.FindPendingEnrollmentAsync(user.Id, flow.EnrollmentProtectedSecret, ct);
+        Enrollment = await totp.FindPendingEnrollmentAsync(user.Id, flow.EnrollmentProtectedSecret!, ct);
         if (Enrollment is null || await totp.IsEnabledAsync(user.Id, ct)) return null;
+        var currentFactorState = TotpFactorState.Capture(
+            await totp.GetCredentialsAsync(user.Id, ct));
+        if (!string.Equals(
+                currentFactorState,
+                flow.EnrollmentFactorState,
+                StringComparison.Ordinal)
+            || !string.Equals(
+                currentFactorState,
+                TotpFactorState.Capture(Array.Empty<Guid>()),
+                StringComparison.Ordinal))
+            return null;
         // First-time enrollment is only for accounts without any second factor.
         // A passkey added after the flow started must not be bypassed either.
         if ((await webAuthn.GetEnabledCredentialsAsync(user.Id, ct)).Count > 0) return null;
+        EnrollmentExpiresAt = new DateTimeOffset(flow.EnrollmentExpiresAtUtcTicks!.Value, TimeSpan.Zero);
         ContinueUrl = !string.IsNullOrWhiteSpace(flow.ReturnUrl) && Url.IsLocalUrl(flow.ReturnUrl)
             ? flow.ReturnUrl : "/account";
         return (user, flow);

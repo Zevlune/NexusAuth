@@ -1,8 +1,10 @@
 name: webauthnnexusauth
 
+# Production-safe WebAuthn deployment template. The local demo is explicitly
+# selected with docker-compose.webauthn.local.yml.
 services:
   webauthn-nexusauth-db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     environment:
       TZ: Asia/Shanghai
       POSTGRES_USER: ${WEBAUTHN_NEXUSAUTH_POSTGRES_USER:-webauthnnexusauth}
@@ -30,19 +32,22 @@ services:
       dockerfile: src/NexusAuth.Host/Dockerfile
     environment:
       TZ: Asia/Shanghai
-      ASPNETCORE_ENVIRONMENT: ${WEBAUTHN_NEXUSAUTH_ENVIRONMENT:-Development}
+      ASPNETCORE_ENVIRONMENT: ${WEBAUTHN_NEXUSAUTH_ENVIRONMENT:-Production}
       ConnectionStrings__Default: ${WEBAUTHN_NEXUSAUTH_DATABASE_CONNECTION_STRING:?Set WEBAUTHN_NEXUSAUTH_DATABASE_CONNECTION_STRING}
       Jwt__SigningPassword: ${WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD:?Set WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD}
     volumes:
-      - ${WEBAUTHN_NEXUSAUTH_APPSETTINGS_FILE:-./docker/webauthn-host.appsettings.json}:/app/appsettings.${WEBAUTHN_NEXUSAUTH_ENVIRONMENT:-Development}.json:ro
+      - ${WEBAUTHN_NEXUSAUTH_APPSETTINGS_FILE:-./docker/webauthn-host.appsettings.json}:/app/appsettings.${WEBAUTHN_NEXUSAUTH_ENVIRONMENT:-Production}.json:ro
       - webauthnnexusauth-signing-key:/app/App_Data
-      - webauthnnexusauth-data-protection-keys:/root/.aspnet/DataProtection-Keys
-      - ./logs/webauthn-nexusauth:/app/logs
+      - webauthnnexusauth-data-protection-keys:/home/app/.aspnet/DataProtection-Keys
+      - webauthnnexusauth-logs:/app/logs
     depends_on:
       webauthn-nexusauth-db:
         condition: service_healthy
+    networks:
+      - default
+      - sso-proxy
     ports:
-      - "5200:8080"
+      - "127.0.0.1:5200:8080"
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080'"]
       interval: 5s
@@ -51,7 +56,16 @@ services:
       start_period: 20s
     restart: unless-stopped
 
+networks:
+  default:
+  sso-proxy:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${NEXUSAUTH_SSO_PROXY_SUBNET:-172.30.57.0/28}
+
 volumes:
   webauthnnexusauth-db-data:
   webauthnnexusauth-signing-key:
   webauthnnexusauth-data-protection-keys:
+  webauthnnexusauth-logs:

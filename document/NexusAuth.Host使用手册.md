@@ -56,7 +56,7 @@ Host 可以在不启动 Workbench API、Dashboard 的情况下运行。Host 需�
 - 做邮箱验证码登录、邮箱绑定和找回密码时，需要可发信的 SMTP。
 - 做 Passkey 登录或注册时，浏览器访问的域名、Origin 必须与 WebAuthn 配置一致。
 
-Host 镜像构建见 [`src/NexusAuth.Host/Dockerfile`](../src/NexusAuth.Host/Dockerfile)，运行端口为容器内的 `8080`。
+Host 镜像构建见 [`src/NexusAuth.Host/Dockerfile`](../src/NexusAuth.Host/Dockerfile)，运行端口为容器内的 `8080`。镜像以 UID/GID `1654` 的非 root `app` 用户运行，数据目录和日志目录归该用户所有。
 
 ### 2.2 只启动 db 和 sso 的 Compose 流程
 
@@ -80,16 +80,16 @@ docker compose up -d --build db sso
 docker compose logs -f sso
 ```
 
-Compose 默认把 SSO 暴露在本机回环地址：
+Compose 默认把 SSO 和数据库端口暴露在本机回环地址：
 
 - SSO：`http://localhost:5100`
 - PostgreSQL：`127.0.0.1:33210`
 
-Compose 的 `sso` 默认会启用自注册和 Passkey；生产或共享环境应检查这些值。默认不创建管理员，需要时通过 Host 的 appsettings 配置。数据库、签名材料和 Data Protection key ring 使用命名卷持久化。
+基础 Compose 默认使用 `ASPNETCORE_ENVIRONMENT=Production` 和 [`docker/host.appsettings.json`](../docker/host.appsettings.json) 生产模板：HTTPS 占位域名、`CookieSecurePolicy=Always`、Swagger 关闭、自注册和 WebAuthn 关闭，并启用仅信任 `sso-proxy` 网段的 Host 转发头配置。该模板引用 `/app/App_Data/nexusauth-signing.pfx`，Production 不会自动生成签名材料；部署前应通过受控方式把证书放入 `nexusauth-signing-key` 卷，或改用挂载的私有生产配置。需要本地 HTTP 预览时叠加 `docker-compose.local.yml`，它会把 Host 切到 `Development` 并挂载 [`docker/host.local.appsettings.json`](../docker/host.local.appsettings.json)，只有这时才允许在隔离数据卷中自动生成开发证书。默认不创建管理员，需要时通过 Host 的 appsettings 配置。数据库、签名材料、Data Protection key ring 和日志使用命名卷持久化。
 
 #### WebAuthn 专用 Compose
 
-仓库根目录的 [`docker-compose.webauthn.yml`](../docker-compose.webauthn.yml) 用于 WebAuthn / Passkey 的独立测试启动。启动前必须显式设置以下三个变量；Compose 没有默认值，缺少任意一项都会拒绝启动：
+仓库根目录的 [`docker-compose.webauthn.yml`](../docker-compose.webauthn.yml) 是 Production 安全默认的 WebAuthn 部署模板；需要个人本地 WebAuthn / Passkey 演示时，再叠加 [`docker-compose.webauthn.local.yml`](../docker-compose.webauthn.local.yml)。两种模式都要求显式设置以下三个变量；Compose 没有默认值，缺少任意一项都会拒绝启动：
 
 - `WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD`：`webauthn-nexusauth-db` 的 PostgreSQL 账号口令。
 - `WEBAUTHN_NEXUSAUTH_DATABASE_CONNECTION_STRING`：Host 使用的容器内连接串，数据库主机必须是 Compose 服务名 `webauthn-nexusauth-db`；连接串中的数据库用户口令必须与 `WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD` 一致。
@@ -101,7 +101,7 @@ Compose 的 `sso` 默认会启用自注册和 Passkey；生产或共享环境应
 WEBAUTHN_NEXUSAUTH_POSTGRES_PASSWORD='<database-password>' \
 WEBAUTHN_NEXUSAUTH_DATABASE_CONNECTION_STRING='Host=webauthn-nexusauth-db;Port=5432;Database=WebAuthnNexusAuth;Username=<database-user>;Password=<database-password>;Search Path=nexusauth' \
 WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD='<existing-pfx-password>' \
-docker compose -f docker-compose.webauthn.yml up -d --build
+docker compose -f docker-compose.webauthn.yml -f docker-compose.webauthn.local.yml up -d --build
 ```
 
 查看日志：
@@ -110,7 +110,7 @@ docker compose -f docker-compose.webauthn.yml up -d --build
 docker compose -f docker-compose.webauthn.yml logs -f webauthn-nexusauth-sso
 ```
 
-测试启动时，`Jwt__SigningPassword` / `WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD` 必须与已有开发签名 PFX/P12 的文件口令匹配。环境变量只提供解密口令，不会修改已有证书文件的口令；如果证书卷中的文件已经存在，修改环境变量不会重新生成或重新加密该文件。
+本地覆盖启动时，`Jwt__SigningPassword` / `WEBAUTHN_NEXUSAUTH_SIGNING_PASSWORD` 必须与已有开发签名 PFX/P12 的文件口令匹配；Development 模式只在证书不存在时自动生成开发证书。生产方式只使用 `docker-compose.webauthn.yml`，需预先在 `webauthnnexusauth-signing-key` 卷中提供 `/app/App_Data/nexusauth-signing.pfx`，并由接入 `sso-proxy` 的 TLS 代理转发。环境变量只提供解密口令，不会修改已有证书文件的口令；如果证书卷中的文件已经存在，修改环境变量不会重新生成或重新加密该文件。
 
 ### 2.3 数据库初始化和迁移边界
 
@@ -241,7 +241,7 @@ Host 首先从 [`appsettings.json`](../src/NexusAuth.Host/appsettings.json) 和 
 
 其他业务配置，例如 `Jwt__Issuer` 和 `Smtp__Password`，仍只从 JSON 读取；`NEXUSAUTH_*` 不是 Host 的业务配置源，命令行参数和 User Secrets 也不会作为业务配置源保留。`ASPNETCORE_ENVIRONMENT` 用于选择环境文件，`ASPNETCORE_URLS` 或 `--urls` 用于监听地址。
 
-根 Compose 默认挂载 [`docker/host.appsettings.json`](../docker/host.appsettings.json)，可通过 `NEXUSAUTH_HOST_APPSETTINGS_FILE` 指定部署配置文件。Issuer、SMTP 和功能开关等业务配置仍在该文件中；数据库连接和签名口令由 Compose 通过 Host 允许的 `ConnectionStrings__Default`、`Jwt__SigningPassword` 环境覆盖注入。修改后重启 Host。轮换 PostgreSQL 用户或密码时，还须同步更新实际数据库账号和 `NEXUSAUTH_DATABASE_CONNECTION_STRING`，并让 Workbench 的连接串保持一致。Host 的 `Jwt:Issuer` 必须与 Workbench 的 Authority 一致。
+根 Compose 默认以 `Production` 挂载生产模板 [`docker/host.appsettings.json`](../docker/host.appsettings.json) 到 `/app/appsettings.Production.json`，可通过 `NEXUSAUTH_HOST_APPSETTINGS_FILE` 指定部署配置文件。本地覆盖 `docker-compose.local.yml` 会显式切到 `Development` 并把 [`docker/host.local.appsettings.json`](../docker/host.local.appsettings.json) 挂到 `/app/appsettings.Development.json`。Issuer、SMTP、Cookie、Swagger 和功能开关等业务配置仍在该文件中；数据库连接和签名口令由 Compose 通过 Host 允许的 `ConnectionStrings__Default`、`Jwt__SigningPassword` 环境覆盖注入。修改后重启 Host。轮换 PostgreSQL 用户或密码时，还须同步更新实际数据库账号和 `NEXUSAUTH_DATABASE_CONNECTION_STRING`，并让 Workbench 的连接串保持一致。Host 的 `Jwt:Issuer` 必须与 Workbench 的 Authority 一致。
 
 ### 3.2 默认配置差异
 
@@ -250,22 +250,24 @@ Host 首先从 [`appsettings.json`](../src/NexusAuth.Host/appsettings.json) 和 
 | 配置 | `appsettings.json` | `appsettings.Development.json` | launch profile / Compose |
 | --- | --- | --- | --- |
 | `ConnectionStrings:Default` | `localhost:5432`，示例密码 | `127.0.0.1:33210`，开发库 | Compose 配置文件默认指向 `db:5432` |
-| `Jwt:Issuer` | `http://localhost:5100` | 不覆盖 | Compose 默认 `http://localhost:5100` |
+| `Jwt:Issuer` | `http://localhost:5100` | 不覆盖 | 生产模板 `https://sso.example.com`；本地覆盖 `http://localhost:5100` |
 | `Jwt:SigningMode` | `Certificate` | `Certificate` | Host/Compose 默认 `Certificate` |
 | `Jwt:SigningPassword` | 未设置 | `nexusauth-development` | Compose 默认 `nexusauth-compose-dev` |
 | `Smtp:Enabled` | `false` | 不覆盖 | 仅从 Host appsettings 读取 |
 | `Smtp:Password` | 空 | 不覆盖 | 仅从 Host appsettings 读取 |
-| `SelfRegistration:Enabled` | `false` | 不覆盖 | Compose 配置文件默认 `true` |
+| `Security:CookieSecurePolicy` | `Always` | `SameAsRequest` | 生产模板 `Always`；本地覆盖 `SameAsRequest` |
+| `Swagger:Enabled` | `false` | `true` | 仅 Development 或显式 `true` 启用 |
+| `SelfRegistration:Enabled` | `false` | 不覆盖 | 生产模板 `false`；本地覆盖 `true` |
 | `Scim:Enabled` | `true` | 不覆盖 | 按需在 appsettings 配置 |
-| `WebAuthn:Enabled` | `false` | 不覆盖 | Compose 配置文件默认 `true` |
-| `WebAuthn:Origins` | `http://localhost:5200` | 不覆盖 | Compose 配置文件默认 `http://localhost:5100` |
+| `WebAuthn:Enabled` | `false` | 不覆盖 | 生产模板 `false`；本地覆盖 `true` |
+| `WebAuthn:Origins` | `http://localhost:5200` | 不覆盖 | 生产模板 `https://sso.example.com`；本地覆盖 `http://localhost:5100` |
 | Bootstrap 管理员 | 用户名和密码为空，跳过初始化 | 不覆盖 | 按需在 Host 的 appsettings 配置 |
 
 示例配置中的数据库密码、签名密码和 Bootstrap 密码都只适合本地开发。生产环境应使用受权限控制的 appsettings 文件，并只读挂载到容器。
 
 ### 3.3 容器配置
 
-在容器中通过只读挂载提供环境配置文件。完整键参考 [Host 配置示例](appsettings.Host.complete.example.json)。直接部署配置模板见 [`deploy/direct/sso.appsettings.example.json`](../deploy/direct/sso.appsettings.example.json)。
+在容器中通过只读挂载提供环境配置文件。完整键参考 [Host 配置示例](appsettings.Host.complete.example.json)。直接部署配置模板见 [`deploy/direct/sso.appsettings.example.json`](../deploy/direct/sso.appsettings.example.json)，部署边界和非 root 卷迁移见 [`deploy/direct/README.md`](../deploy/direct/README.md)。Host 镜像只复制构建所需的 `Directory.Build.props`、`Directory.Packages.props`、`nuget.config` 和 `src/`，不会把仓库中的私人 appsettings、`.env` 或会话目录带入镜像。
 
 ### 3.4 SMTP 与验证码
 
@@ -372,10 +374,10 @@ Host 使用 ASP.NET Core Data Protection 保护：
 - Passkey 注册和登录挑战状态；
 - 滑块验证码挑战。
 
-仓库没有在代码中注册自定义 Data Protection 持久化提供程序。容器部署把默认 key ring 挂载为 `/root/.aspnet/DataProtection-Keys`：
+仓库没有在代码中注册自定义 Data Protection 持久化提供程序。Host 镜像设置 `HOME=/home/app` 并以非 root `app` 用户运行，Compose 把默认 key ring 挂载为 `/home/app/.aspnet/DataProtection-Keys`：
 
 ```yaml
-- nexusauth-sso-keys:/root/.aspnet/DataProtection-Keys
+- nexusauth-sso-keys:/home/app/.aspnet/DataProtection-Keys
 ```
 
 生产要求：
@@ -385,9 +387,11 @@ Host 使用 ASP.NET Core Data Protection 保护：
 - 备份 key ring，并把备份当作敏感材料；
 - 丢失 key ring 会导致旧 Cookie 失效、TOTP secret 无法解密、Passkey 流程状态失效。
 
+从旧版 root 镜像升级时，不要删除已有密钥卷。先停止服务并备份卷内容，再一次性把卷内文件所有者改为 UID/GID `1654`，确认新用户可读后再启动新版容器。
+
 ### 3.7 日志
 
-Host 使用 `Luck.Logging.Serilog`，配置节为 `LuckLogging`，默认写入 `logs/nexusauth-sso-.log`。根 Compose 把 `/app/logs` 映射到宿主机 `./logs/sso`。
+Host 使用 `Luck.Logging.Serilog`，配置节为 `LuckLogging`，默认写入 `logs/nexusauth-sso-.log`。根 Compose 把 `/app/logs` 挂载到命名卷 `nexusauth-sso-logs`，由非 root 运行用户直接写入；查看文件可使用 `docker compose exec sso ls /app/logs` 或 `docker compose cp`。
 
 默认日志参数包括：
 
@@ -403,7 +407,9 @@ Host 使用 `Luck.Logging.Serilog`，配置节为 `LuckLogging`，默认写入 `
 
 ### 3.8 反向代理与客户端 IP
 
-默认情况下，Host 不处理 `X-Forwarded-*`。只有显式启用并配置可信代理时才接受转发头，见 [`src/NexusAuth.Host/Authentication/ClientIpConfiguration.cs`](../src/NexusAuth.Host/Authentication/ClientIpConfiguration.cs)。
+默认情况下，Host 不处理 `X-Forwarded-*`。只有显式启用并配置可信代理时才接受转发头，见 [`src/NexusAuth.Host/Authentication/ClientIpConfiguration.cs`](../src/NexusAuth.Host/Authentication/ClientIpConfiguration.cs)。随附生产模板启用转发头，并仅信任内部 `sso-proxy` 网络默认子网 `172.30.57.0/28`；本地预览配置关闭转发头。
+
+根目录和直接部署 Compose 让 `sso` 加入内部网络 `sso-proxy`（`NEXUSAUTH_SSO_PROXY_SUBNET` 可覆盖子网），并把发布端口绑定到 `127.0.0.1`。只有终止 TLS 的反向代理容器应接入该网络，并覆盖客户端提供的转发头；修改子网时必须同步修改 Host appsettings 中的 `ClientIp:KnownNetworks`。
 
 ```json
 {
@@ -425,7 +431,7 @@ Host 使用 `Luck.Logging.Serilog`，配置节为 `LuckLogging`，默认写入 `
 - 多级代理要逐层配置可信节点和跳数；
 - 审计和限流使用的是处理后的客户端地址。
 
-生产环境还应让 `Jwt:Issuer` 和 Discovery 使用对外 HTTPS 地址。`Jwt:Issuer` 直接决定 Discovery 中的 issuer 和 token 的 `iss`。
+生产环境还应让 `Jwt:Issuer` 和 Discovery 使用对外 HTTPS 地址，并保持 `Security:CookieSecurePolicy=Always`、`Swagger:Enabled=false`。`Jwt:Issuer` 直接决定 Discovery 中的 issuer 和 token 的 `iss`。
 
 仓库的 APISIX 本地 backchannel 路由在 [`docker/apisix/backchannel-route.json`](../docker/apisix/backchannel-route.json) 中使用 `/*`，把 `5100` 入口的请求原样转发到 `sso:8080`。如果由其他网关暴露 Host，也应保留 ASP.NET 路由的精确路径：
 
@@ -483,7 +489,7 @@ Bootstrap 配置示例：
 
 TOTP 为 `conditional` 时，只有账号已经启用 TOTP 才要求第二因子。TOTP 为 `required` 时，未配置 TOTP 的账号无法登录，并且账号中心不允许关闭 TOTP。
 
-登录成功后会创建 SSO session，并写入名为 `.NexusAuth.Identity` 的 Cookie。Cookie 默认 HttpOnly、SameSite=Lax，`SecurePolicy=SameAsRequest`。更完整的会话行为由 `LoginFlow` 和数据库中的 SSO session 共同决定。
+登录成功后会创建 SSO session，并写入名为 `.NexusAuth.Identity` 的 Cookie。Cookie 默认 HttpOnly、SameSite=Lax；基础配置为 `SecurePolicy=Always`，Development 和显式本地覆盖为 `SameAsRequest`。更完整的会话行为由 `LoginFlow` 和数据库中的 SSO session 共同决定。
 
 `LoginFlow` 默认值：
 
@@ -895,7 +901,7 @@ curl -sS -X POST 'http://localhost:5100/connect/revocation' \
 - 撤销全部 SSO session；
 - 让 Host 侧后续 introspection 和 userinfo 拒绝旧 access token。
 
-OIDC 注销端点 `/connect/endsession` 先校验可选的 `id_token_hint` 和已登记的 `post_logout_redirect_uri`，再显示本地确认页。POST 请求需要防伪令牌；确认后，如果当前 Cookie 中存在有效用户和 SSO session，Host 会撤销该用户全部 refresh token 和 SSO session，再清除 Cookie。仅 GET 展示确认页本身不会注销。
+OIDC 注销端点 `/connect/endsession` 先校验可选的 `id_token_hint` 和已登记的 `post_logout_redirect_uri`，再显示本地确认页。POST 请求需要防伪令牌；确认后，如果当前 Cookie 中存在有效用户和 SSO session，Host 会撤销当前 `sid` 对应的会话，再清除 Cookie。RP 应主动撤销自身令牌。账号中心的全局退出仍会撤销全部令牌和会话。仅 GET 展示确认页本身不会注销。
 
 如果下游资源服务只做 JWT 本地验签，并且不调用 introspection，也不检查 token epoch，那么它可能在 access token 自身过期前继续接受旧 token。需要立即失效时，资源服务必须接入 introspection 或增加相应的撤销检查。
 
@@ -1265,7 +1271,7 @@ Host 的端点 token bucket 和邮箱验证码发送限流均按实例内存执�
 
 ## 11. 生产检查清单
 
-1. 使用 `ASPNETCORE_ENVIRONMENT=Production`，不要把开发默认值带到生产。
+1. 使用 `ASPNETCORE_ENVIRONMENT=Production`，保持 `Security:CookieSecurePolicy=Always` 和 `Swagger:Enabled=false`，不要把开发默认值带到生产。
 2. 为 `Jwt:Issuer` 配置公开 HTTPS 地址，并确保 token 的 `iss`、Discovery 和客户端校验一致。
 3. 预置受管 RSA 签名证书或密钥文件；不要把私钥提交到仓库。
 4. 需要轮换时使用 `Jwt:SigningKeys` 数组，先并行发布新旧公钥，再移除旧密钥。
@@ -1273,8 +1279,8 @@ Host 的端点 token bucket 和邮箱验证码发送限流均按实例内存执�
 6. 配置真实的 SMTP；不要把授权码写入镜像、仓库或普通配置文件。
 7. 覆盖 `BootstrapAdmin` 的用户名和密码；已有管理员密码不会被配置自动重置。
 8. 使用独立数据库账号、强密码和受控网络，并预先执行当前 schema；已有数据库升级时先执行 `refresh-token-claims-upgrade.sql`、`sso-session-epoch-upgrade.sql` 和 `database/migrations/20261205_01_email_verification_state.sql`。运行时账号需要邮箱验证码挑战表的常规 DML 权限，迁移/初始化账号需要 `nexusauth` schema 的建表和建索引权限。Host 不代替迁移工具。
-9. 在反向代理后只信任明确的代理 IP 或 CIDR，代理入口覆盖客户端转发头。
-10. 使用 HTTPS、受控日志目录、日志轮转和集中日志采集。
+9. 在反向代理后只信任明确的代理 IP 或 CIDR（Compose 生产模板为 `sso-proxy` 的 `172.30.57.0/28`），代理入口覆盖客户端转发头；不要把普通客户端或无关容器加入代理网络。
+10. 使用 HTTPS、受控日志目录、日志轮转和集中日志采集；Host 和 Workbench API 容器以 UID/GID `1654` 非 root 运行，挂载密钥卷前确认文件权限。
 11. 为 SCIM 和 Open API 分别使用最小权限凭证，定期轮换和撤销。
 12. 多实例部署前，确认需要共享验证码挑战状态的实例已升级并连接同一数据库及 `nexusauth` schema，且未与旧的进程内存验证码版本混跑；滑块验证码状态、入口限流和邮箱验证码发送限流的全局控制需由网关或专门的共享限流组件提供。
 

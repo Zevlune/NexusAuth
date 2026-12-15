@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using NexusAuth.Domain.AggregateRoots.Users;
+using NexusAuth.Domain.Entities;
 
 namespace NexusAuth.Persistence.Configurations;
 
@@ -21,6 +22,9 @@ public class UserConfiguration : IEntityTypeConfiguration<User>
         builder.Property(u => u.ExternalId)
             .HasColumnName("external_id")
             .HasMaxLength(256);
+
+        builder.Property(u => u.ProvisionedByCredentialId)
+            .HasColumnName("provisioned_by_credential_id");
 
         builder.Property(u => u.PasswordHash)
             .HasColumnName("password_hash")
@@ -97,8 +101,24 @@ public class UserConfiguration : IEntityTypeConfiguration<User>
             .IsRowVersion();
 
         builder.HasIndex(u => u.Username).IsUnique();
-        builder.HasIndex(u => u.ExternalId).IsUnique().HasFilter("external_id IS NOT NULL");
+        builder.HasIndex(u => u.ExternalId)
+            .HasDatabaseName("ix_users_external_id")
+            .IsUnique()
+            .HasFilter("external_id IS NOT NULL AND provisioned_by_credential_id IS NULL");
+        builder.HasIndex(u => new { u.ProvisionedByCredentialId, u.ExternalId })
+            .HasDatabaseName("ix_users_provisioned_by_credential_id_external_id")
+            .IsUnique()
+            .HasFilter("provisioned_by_credential_id IS NOT NULL AND external_id IS NOT NULL");
+        builder.HasIndex(u => u.ProvisionedByCredentialId)
+            .HasDatabaseName("ix_users_provisioned_by_credential_id")
+            .HasFilter("provisioned_by_credential_id IS NOT NULL");
         builder.HasIndex(u => u.Email).IsUnique().HasFilter("email IS NOT NULL");
         builder.HasIndex(u => u.PhoneNumber).IsUnique().HasFilter("phone_number IS NOT NULL");
+
+        builder.HasOne<ScimServicePrincipalCredential>()
+            .WithMany()
+            .HasForeignKey(u => u.ProvisionedByCredentialId)
+            .HasConstraintName("fk_users_provisioned_by_credential")
+            .OnDelete(DeleteBehavior.SetNull);
     }
 }

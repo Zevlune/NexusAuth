@@ -162,7 +162,8 @@ public sealed class EmailAccountService(
         await sessions.RevokeAllForUserAsync(user.Id, ct);
     }
 
-    private bool Eligible(User? user) => user is { IsActive: true } && !string.IsNullOrWhiteSpace(user.Email)
+    // Provisioning contacts are directory attributes, not proof of mailbox ownership.
+    private bool Eligible(User? user) => user is { IsActive: true, ProvisionedByCredentialId: null } && !string.IsNullOrWhiteSpace(user.Email)
         && !user.IsLoginLocked(DateTimeOffset.UtcNow) && policy.CheckUser(user).IsSuccess;
 
     private Task<bool> ValidateSecondFactorAsync(Guid userId, string? code, CancellationToken ct)

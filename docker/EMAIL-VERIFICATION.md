@@ -49,7 +49,7 @@ Workbench 是独立进程，不受 Host 的 `appsettings*.json` 或本次 Host S
 
 Host 记录 SMTP 失败为 Error，包含异常详情、服务器、端口、安全模式和失败阶段：`connect-tls`（连接或 TLS）、`authenticate`（账号或授权码认证）、`send`（邮件提交）。SMTP 接收成功记录 Information；这代表服务器接受邮件，不保证最终进入收件箱。发送冷却、SMTP 禁用等拒绝记录 Warning，账号不可用导致跳过发送记录 Information。
 
-Compose 查看：`docker compose logs --tail=200 sso`。默认文件日志在容器 `/app/logs/nexusauth-sso-*.log`，本地 Compose 映射为宿主机 `logs/sso/`。宿主机配置可通过 `LuckLogging:FilePath` 修改，日志级别须允许 Warning/Error。
+Compose 查看：`docker compose logs --tail=200 sso`。默认文件日志在容器 `/app/logs/nexusauth-sso-*.log`，由命名卷 `nexusauth-sso-logs` 持久化，避免非 root 运行用户受到宿主机绑定目录权限影响。配置可通过 `LuckLogging:FilePath` 修改，日志级别须允许 Warning/Error；需要查看文件时可使用 `docker compose exec sso ls /app/logs` 或 `docker compose cp`。
 
 ## 数据库升级
 

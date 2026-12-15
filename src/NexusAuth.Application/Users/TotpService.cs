@@ -27,7 +27,12 @@ public sealed class TotpService(
         var credential = UserCredential.CreatePendingTotp(user.Id, protectedSecret, expiresAt, now: now);
         await credentialRepository.AddAsync(credential, ct);
 
-        return new TotpEnrollment(credential.Id, protectedSecret, secret, BuildOtpauthUri(user, secret));
+        return new TotpEnrollment(
+            credential.Id,
+            protectedSecret,
+            secret,
+            BuildOtpauthUri(user, secret),
+            expiresAt);
     }
 
     public async Task<TotpEnrollment?> FindPendingEnrollmentAsync(
@@ -49,15 +54,29 @@ public sealed class TotpService(
             || !TryUnprotect(protectedSecret, out var secret))
             return null;
 
-        return new TotpEnrollment(credential!.Id, protectedSecret, secret, BuildOtpauthUri(user, secret));
+        return new TotpEnrollment(
+            credential!.Id,
+            protectedSecret,
+            secret,
+            BuildOtpauthUri(user, secret),
+            expiresAt);
     }
+
+    public Task<bool> ConfirmEnrollmentAsync(
+        Guid userId,
+        string protectedSecret,
+        string code,
+        long? expectedTokenEpoch = null,
+        CancellationToken ct = default) =>
+        ConfirmEnrollmentAsync(userId, protectedSecret, code, expectedTokenEpoch, null, ct);
 
     public async Task<bool> ConfirmEnrollmentAsync(
         Guid userId,
         string protectedSecret,
         string code,
-        long? expectedTokenEpoch = null,
-        CancellationToken ct = default)
+        long? expectedTokenEpoch,
+        string? expectedTotpFactorState,
+        CancellationToken ct)
     {
         var user = await userRepository.FindByIdAsync(userId, ct);
         if (user is null)
@@ -72,6 +91,14 @@ public sealed class TotpService(
         if (!user.IsActive || user.IsLoginLocked(now)
             || (expectedTokenEpoch.HasValue && expectedTokenEpoch.Value != (user.TokenInvalidBefore?.UtcTicks ?? 0)))
             return false;
+
+        if (expectedTotpFactorState is not null)
+        {
+            var enabledTotp = await credentialRepository.GetEnabledTotpAsync(userId, ct);
+            var currentFactorState = TotpFactorState.Capture(enabledTotp.Select(credential => credential.Id));
+            if (!string.Equals(currentFactorState, expectedTotpFactorState, StringComparison.Ordinal))
+                return false;
+        }
 
         var credential = await credentialRepository.FindPendingTotpAsync(userId, protectedSecret, ct);
         if (credential is null || credential.PendingExpiresAt <= now)

@@ -19,13 +19,14 @@ Host 的应用配置从 `appsettings.json` 和 `appsettings.{环境}.json` 读�
 
 ## 安全默认值与本地运行
 
-已有部署升级资源完整性、MFA 恢复和并发保护时，请先阅读 [安全修复升级说明](document/2026-11-01-安全修复升级说明.md)，按顺序执行数据库升级脚本再启动服务。
+已有部署升级资源完整性、MFA 恢复和并发保护时，请先阅读 [安全修复升级说明](document/2026-11-01-安全修复升级说明.md)；升级资源与客户端管理时再阅读 [资源、客户端与系统托管对象管理加固](document/2026-12-15-资源与客户端管理加固说明.md)，按顺序执行数据库升级脚本后再启动服务。
 
 - Workbench 基础配置中的 `Auth:Authority` 为空，`Auth:RequireHttpsMetadata=true`；仓库的 Development 配置为本机开发显式覆盖为 `http://localhost:5100` 和 `false`。配置层允许任何环境显式设为 `false`，但规范上仅限隔离本地开发显式关闭。
 - Workbench 固定使用 `ClientSecretBasic` 客户端认证；登录流程状态默认保存在当前进程内。多实例部署应开启 Redis 流程存储、Redis 刷新协调并共享 Data Protection key ring，见 [Extension README](./admin/src/NexusAuth.Extension/README.md#集群部署)。
-- Cookie 的基础 `Security:CookieSecurePolicy=Always`；Development 显式覆盖为 `SameAsRequest`。部署时不要在 HTTP 环境静默降低生产默认值。
-- Swagger 仅在 Development 环境或显式设置 `Swagger:Enabled=true` 时启用。
-- 转发头默认关闭。启用时必须配置明确的 `Security:KnownProxies` 或 `Security:KnownNetworks`；应用只信任这些代理或网络。
+- Host 和 Workbench 的基础 `Security:CookieSecurePolicy=Always`；Development 及显式本地覆盖才改为 `SameAsRequest`。部署时不要在 HTTP 环境静默降低生产默认值。
+- Host 和 Workbench 的 Swagger 仅在 Development 环境或显式设置 `Swagger:Enabled=true` 时启用，生产模板显式关闭。
+- 转发头默认关闭。Host 使用 `ClientIp:KnownProxies` / `ClientIp:KnownNetworks`，Workbench 使用 `Security:KnownProxies` / `Security:KnownNetworks`；只有明确的代理或专用网段可提供转发头。
+- 应用 Dockerfile 与基础设施 Compose 的基础镜像固定到摘要，版本说明和受控更新步骤见 [容器镜像摘要固定](docker/IMAGE-PINNING.md)。
 - `/api` 与 `/signin-oidc` 响应使用 `Cache-Control: no-store`，避免登录状态和令牌交换结果进入浏览器或代理缓存。
 
 本地 Compose 必须显式叠加本地覆盖文件，由它启用隔离演示所需的 HTTP 设置：
@@ -34,7 +35,7 @@ Host 的应用配置从 `appsettings.json` 和 `appsettings.{环境}.json` 读�
 docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
 ```
 
-基础 `docker-compose.yml` 保持 HTTPS 安全默认，不因本地预览而降低；生产使用 HTTPS Authority、`RequireHttpsMetadata=true`、`CookieSecurePolicy=Always` 和明确可信的代理网络。Compose 中 `admin-api` 没有映射宿主机端口。Host 的 SMTP 默认关闭，可在 appsettings 中启用并补齐邮件配置。
+基础 `docker-compose.yml` 保持 Production 安全默认，不因本地预览而降低；生产使用 HTTPS Authority、`RequireHttpsMetadata=true`、`CookieSecurePolicy=Always` 和明确可信的代理网络。Host、WebAuthn 和直接部署模板只把 HTTP 端口绑定到 `127.0.0.1`，`sso-proxy` 与 `workbench-proxy` 为内部代理网络，`admin-api` 不映射宿主机端口。Host 与 Workbench API 容器以 UID/GID `1654` 非 root 运行，Data Protection key ring 挂在 `/home/app/.aspnet/DataProtection-Keys`。Host 的 SMTP 默认关闭，可在 appsettings 中启用并补齐邮件配置。
 
 ## 代码结构
 
@@ -54,7 +55,7 @@ demo/                              各类业务接入示例
 tests/                             自动化测试
 document/                          两套使用手册与专题文档
 production-init.sql                数据库初始化脚本
-docker-compose.yml                 本地容器编排
+docker-compose.yml                 Production 安全默认容器编排（本地预览叠加 docker-compose.local.yml）
 ```
 
 ## 文档范围

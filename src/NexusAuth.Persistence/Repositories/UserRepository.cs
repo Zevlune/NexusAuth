@@ -31,6 +31,23 @@ public class UserRepository : EfCoreAggregateRootRepository<User, Guid>, IUserRe
         return await FindAll(u => u.ExternalId == externalId.Trim()).FirstOrDefaultAsync(ct);
     }
 
+    public async Task<User?> FindScimByExternalIdAsync(
+        Guid provisionedByCredentialId,
+        string externalId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(externalId);
+        if (provisionedByCredentialId == Guid.Empty)
+            throw new ArgumentException(
+                "A provisioning credential id is required.",
+                nameof(provisionedByCredentialId));
+
+        return await FindAll(user =>
+                user.ProvisionedByCredentialId == provisionedByCredentialId
+                && user.ExternalId == externalId.Trim())
+            .FirstOrDefaultAsync(ct);
+    }
+
     public async Task<User?> FindByEmailAsync(string email, CancellationToken ct = default)
     {
         var normalizedEmail = email.ToLowerInvariant();
@@ -108,6 +125,40 @@ public class UserRepository : EfCoreAggregateRootRepository<User, Guid>, IUserRe
     {
         // 中文注释：系统账号（管理员）不通过 SCIM 暴露。
         var query = FindAll(user => !user.IsSystemAccount);
+        if (!string.IsNullOrWhiteSpace(userName))
+            query = query.Where(user => user.Username == userName);
+        if (!string.IsNullOrWhiteSpace(externalId))
+            query = query.Where(user => user.ExternalId == externalId);
+        if (isActive.HasValue)
+            query = query.Where(user => user.IsActive == isActive.Value);
+        if (!string.IsNullOrWhiteSpace(email))
+            query = query.Where(user => user.Email == email.ToLowerInvariant());
+
+        var total = await query.CountAsync(ct);
+        var items = await query.OrderBy(user => user.Id)
+            .Skip(startIndex - 1)
+            .Take(count)
+            .ToListAsync(ct);
+        return (items, total);
+    }
+
+    public async Task<(IReadOnlyList<User> Items, int Total)> GetScimPagedAsync(
+        Guid provisionedByCredentialId,
+        string? userName,
+        string? externalId,
+        bool? isActive,
+        string? email,
+        int startIndex,
+        int count,
+        CancellationToken ct = default)
+    {
+        if (provisionedByCredentialId == Guid.Empty)
+            throw new ArgumentException(
+                "A provisioning credential id is required.",
+                nameof(provisionedByCredentialId));
+
+        var query = FindAll(user =>
+            user.ProvisionedByCredentialId == provisionedByCredentialId && !user.IsSystemAccount);
         if (!string.IsNullOrWhiteSpace(userName))
             query = query.Where(user => user.Username == userName);
         if (!string.IsNullOrWhiteSpace(externalId))

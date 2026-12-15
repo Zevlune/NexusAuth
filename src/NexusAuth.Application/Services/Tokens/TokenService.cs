@@ -380,7 +380,8 @@ public class TokenService(
             existingToken.UserId,
             existingToken.Scope,
             TimeSpan.FromMinutes(_jwtOptions.RefreshTokenLifetimeMinutes),
-            existingToken.ClaimsJson);
+            existingToken.ClaimsJson,
+            absoluteExpiry: existingToken.ExpiresAt);
         var rotatedToken = await refreshTokenRepository.RotateAsync(
             RefreshToken.Hash(refreshTokenString),
             existingToken.ClientId,

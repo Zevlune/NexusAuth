@@ -393,9 +393,6 @@ const UserManagementPage = () => {
   };
 
   const handleShowRevokeTokens = (user: ManagedUser) => {
-    if (user.isSystemAccount) {
-      return;
-    }
     setRevokeTokensTarget(user);
   };
 
@@ -548,7 +545,10 @@ const UserManagementPage = () => {
       colKey: 'operation', title: '操作', width: 280, fixed: compactTable ? undefined : 'right',
       cell: ({ row }) => <div className="user-management-row-actions">
         <Button variant="text" theme="primary" icon={<BrowseIcon />} onClick={() => void handleShowDetails(row)}>查看</Button>
-        {row.isSystemAccount ? <Button variant="text" onClick={() => { setFactorResetReason(''); setFactorResetTarget(row); }}>重置第二因子</Button> : <>
+        {row.isSystemAccount ? <>
+          <Button variant="text" theme="danger" onClick={() => handleShowRevokeTokens(row)}>撤销全部令牌</Button>
+          <Button variant="text" onClick={() => { setFactorResetReason(''); setFactorResetTarget(row); }}>重置第二因子</Button>
+        </> : <>
           <Button variant="text" theme="primary" icon={<EditIcon />} onClick={() => handleEdit(row)}>编辑</Button>
           <Button variant="text" theme="danger" icon={<DeleteIcon />} onClick={() => handleShowDelete(row)}>删除</Button>
           <Dropdown trigger="click" placement="bottom-right" minColumnWidth={150} options={[
@@ -649,7 +649,7 @@ const UserManagementPage = () => {
           <p>
             将撤销用户 <strong>{revokeTokensTarget?.username}</strong> 的全部令牌。该用户当前所有访问令牌、刷新令牌和会话都会立即失效，需要重新登录。若账号仍处于启用状态，该用户可以重新登录。
           </p>
-          <p>如需持续禁止该用户访问，请在撤销后禁用账号。</p>
+          {!revokeTokensTarget?.isSystemAccount && <p>如需持续禁止该用户访问，请在撤销后禁用账号。</p>}
         </div>
       </Dialog>
 

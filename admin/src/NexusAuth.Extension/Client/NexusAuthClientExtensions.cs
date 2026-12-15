@@ -72,6 +72,9 @@ public static class NexusAuthClientExtensions
         services.TryAddScoped(setup.OpenIdConnectEventsType);
         services.TryAddScoped(setup.JwtBearerEventsType);
         services.TryAddScoped<INexusAuthTokenClient, NexusAuthTokenClient>();
+        services.TryAddSingleton<
+            INexusAuthBrowserRequestValidator,
+            NexusAuthBrowserRequestValidator>();
         NexusAuthClusterRegistration.AddTokenRefresh(services);
         // 同一个后台客户端供原生授权码兑换和 BFF 令牌操作使用，保持一致的客户端认证方式。
         services.AddHttpClient(setup.BackchannelHttpClientName, client => client.Timeout = TimeSpan.FromSeconds(30))
@@ -148,6 +151,7 @@ public static class NexusAuthClientExtensions
                         RequireExpirationTime = true,
                         ValidAlgorithms = settings.ValidAlgorithms,
                         ClockSkew = TimeSpan.FromSeconds(30),
+                        AuthenticationType = setup.BearerScheme,
                         NameClaimType = "name",
                         RoleClaimType = "role",
                     };

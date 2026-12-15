@@ -99,6 +99,34 @@ public sealed class AccountSecurityServiceTests
     }
 
     [Fact]
+    public async Task Pending_enrollment_requires_the_original_enabled_totp_set()
+    {
+        var harness = new TotpHarness();
+        var enrollment = await harness.Service.BeginEnrollmentAsync(harness.User.Id);
+        var code = TotpAlgorithm.ComputeCode(
+            enrollment.ManualEntryKey,
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+
+        Assert.False(await harness.Service.ConfirmEnrollmentAsync(
+            harness.User.Id,
+            enrollment.ProtectedSecret,
+            code,
+            expectedTokenEpoch: 0,
+            expectedTotpFactorState: TotpFactorState.Capture(Array.Empty<Guid>()),
+            CancellationToken.None));
+        Assert.Equal(0, harness.ConfirmedPendingCount);
+
+        Assert.True(await harness.Service.ConfirmEnrollmentAsync(
+            harness.User.Id,
+            enrollment.ProtectedSecret,
+            code,
+            expectedTokenEpoch: 0,
+            expectedTotpFactorState: TotpFactorState.Capture([harness.Credential.Id]),
+            CancellationToken.None));
+        Assert.Equal(1, harness.ConfirmedPendingCount);
+    }
+
+    [Fact]
     public async Task Successful_password_check_does_not_reset_failures_before_the_login_completes()
     {
         var harness = new UserServiceHarness();

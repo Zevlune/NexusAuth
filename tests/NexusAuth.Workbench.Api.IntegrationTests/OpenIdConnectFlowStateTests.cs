@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using NexusAuth.Extension;
+using System.Net;
 using Xunit;
 
 namespace NexusAuth.Workbench.Api.IntegrationTests;
@@ -157,7 +158,35 @@ public sealed class OpenIdConnectFlowStateTests
         Assert.Equal("invalid_callback", probe.Context.Result?.Failure?.Message);
     }
 
-    private static ServiceProvider CreateProvider()
+    [Fact]
+    public async Task Begin_enforces_the_per_source_quota_for_normalized_addresses()
+    {
+        using var provider = CreateProvider(perSourceCapacity: 1);
+        using var scope = provider.CreateScope();
+        var flows = scope.ServiceProvider.GetRequiredService<OpenIdConnectFlowState>();
+
+        await flows.BeginAsync(
+            CreateHttpContext(scope.ServiceProvider, IPAddress.Parse("2001:db8:1:2::1")),
+            new AuthenticationProperties(),
+            OidcScheme);
+
+        await Assert.ThrowsAsync<FlowStateCapacityExceededException>(() =>
+            flows.BeginAsync(
+                CreateHttpContext(
+                    scope.ServiceProvider,
+                    IPAddress.Parse("2001:db8:1:2:ffff::1")),
+                new AuthenticationProperties(),
+                OidcScheme));
+
+        await flows.BeginAsync(
+            CreateHttpContext(
+                scope.ServiceProvider,
+                IPAddress.Parse("2001:db8:1:3::1")),
+            new AuthenticationProperties(),
+            OidcScheme);
+    }
+
+    private static ServiceProvider CreateProvider(int perSourceCapacity = 100)
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -176,7 +205,11 @@ public sealed class OpenIdConnectFlowStateTests
             });
         services
             .AddOpenIdConnectFlowState()
-            .UseInMemory(options => options.Lifetime = TimeSpan.FromMinutes(10));
+            .UseInMemory(options =>
+            {
+                options.Lifetime = TimeSpan.FromMinutes(10);
+                options.PerSourceCapacity = perSourceCapacity;
+            });
 
         return services.BuildServiceProvider(new ServiceProviderOptions
         {
@@ -185,11 +218,17 @@ public sealed class OpenIdConnectFlowStateTests
         });
     }
 
-    private static DefaultHttpContext CreateHttpContext(IServiceProvider services) =>
-        new()
+    private static DefaultHttpContext CreateHttpContext(
+        IServiceProvider services,
+        IPAddress? remoteAddress = null)
+    {
+        var context = new DefaultHttpContext
         {
             RequestServices = services,
         };
+        context.Connection.RemoteIpAddress = remoteAddress;
+        return context;
+    }
 
     private static async Task<CallbackContext> CreateCallbackAsync(
         IServiceProvider services,

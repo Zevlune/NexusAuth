@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.Extensions.Options;
 using NexusAuth.Application.Services.WebAuthn;
+using NexusAuth.Application.Users;
 using NexusAuth.Host.Authentication;
 using System.Security.Claims;
 using NexusAuth.Domain.AggregateRoots.Users;
@@ -18,7 +19,8 @@ public sealed class PasskeyEnrollmentModel(
     IFido2 fido2,
     IUserService userService,
     IWebAuthnService webAuthnService,
-    IOptions<WebAuthnOptions> webAuthnOptions) : PageModel
+    IOptions<WebAuthnOptions> webAuthnOptions,
+    ITotpService totpService) : PageModel
 {
     private readonly WebAuthnOptions _webAuthnOptions = webAuthnOptions.Value;
 
@@ -125,6 +127,17 @@ public sealed class PasskeyEnrollmentModel(
                 IsCredentialIdUniqueToUserCallback = async (input, cancellationToken) =>
                     await webAuthnService.FindCredentialAsync(input.CredentialId, cancellationToken) is null,
             }, ct);
+
+            // The FIDO2 verification can take long enough for another tab to
+            // enable TOTP. Recheck the signed factor state immediately before
+            // persisting the credential.
+            authorization = await ValidateEnrollmentAuthorizationAsync(request.EnrollmentToken, ct);
+            if (authorization.Status == EnrollmentAuthorizationStatus.Forbidden)
+                return Forbid(AppWebModule.AuthenticationScheme);
+            if (authorization.Status != EnrollmentAuthorizationStatus.Authorized)
+                return InvalidEnrollment();
+            enrollment = authorization.Enrollment!;
+
             var registered = await webAuthnService.RegisterCredentialAsync(
                 new WebAuthnCredentialRegistration(
                     enrollment.UserId,
@@ -175,6 +188,17 @@ public sealed class PasskeyEnrollmentModel(
         var user = await userService.FindByIdAsync(enrollment.UserId, ct);
         if (user is not { IsActive: true }
             || !enrollment.IsValidFor(user.Id, user.TokenInvalidBefore, validatedAt))
+            return new EnrollmentAuthorization(EnrollmentAuthorizationStatus.Invalid, enrollment, user, validatedAt);
+
+        if (string.IsNullOrWhiteSpace(enrollment.TotpFactorState))
+            return new EnrollmentAuthorization(EnrollmentAuthorizationStatus.Invalid, enrollment, user, validatedAt);
+
+        var currentFactorState = TotpFactorState.Capture(
+            await totpService.GetCredentialsAsync(enrollment.UserId, ct));
+        if (!string.Equals(
+                currentFactorState,
+                enrollment.TotpFactorState,
+                StringComparison.Ordinal))
             return new EnrollmentAuthorization(EnrollmentAuthorizationStatus.Invalid, enrollment, user, validatedAt);
 
         return new EnrollmentAuthorization(EnrollmentAuthorizationStatus.Authorized, enrollment, user, validatedAt);

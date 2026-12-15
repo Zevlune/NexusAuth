@@ -325,6 +325,23 @@ public sealed class AuthorizeReauthenticationTests : IClassFixture<AuthorizeReau
     }
 
     [Fact]
+    public async Task Consent_survives_a_new_login_marker_when_max_age_expires()
+    {
+        var store = new InMemoryConsentStore();
+        var path = AuthorizeUrl("prompt=consent&max_age=300");
+        var start = CreateController(Principal(DateTimeOffset.UtcNow.AddMinutes(-2)), path, out _, consentStore: store);
+        var consent = Assert.IsType<RedirectResult>(await InvokeAsync(start));
+        var id = QueryHelpers.ParseQuery(new Uri("https://issuer.example" + consent.Url).Query)["id"].ToString();
+        Assert.True(await store.ApproveRequestAsync(id, user.Id, false, default));
+        var callback = "/connect/authorize" + store.GetRequest(id).Query + $"&{AuthorizeController.ConsentParameterName}={id}";
+        var stale = CreateController(Principal(DateTimeOffset.UtcNow.AddMinutes(-6)), callback, out _, consentStore: store);
+        var afterLogin = ExtractReturnUrl(Assert.IsType<RedirectResult>(await InvokeAsync(stale)).Url);
+        var fresh = CreateController(Principal(DateTimeOffset.UtcNow), afterLogin, out _, consentStore: store);
+        var response = Assert.IsType<RedirectResult>(await InvokeAsync(fresh));
+        Assert.Equal("code-123", QueryHelpers.ParseQuery(new Uri(response.Url).Query)["code"].ToString());
+    }
+
+    [Fact]
     public async Task Consent_round_trip_preserves_the_browser_binding_and_consumes_the_marker_once()
     {
         var first = CreateController(

@@ -180,6 +180,11 @@ public sealed class PasskeyAccountTests
                     services.AddScoped(_ => PasskeyManagementTests.RecordingProxy.Create<ITotpService>((method, _) =>
                     {
                         if (method.Name == nameof(ITotpService.IsEnabledAsync)) return TotpEnabled;
+                        if (method.Name == nameof(ITotpService.GetCredentialsAsync))
+                            return (IReadOnlyList<TotpCredentialSummary>)(
+                                TotpEnabled
+                                    ? [new TotpCredentialSummary(CredentialId, "Authenticator", true, DateTimeOffset.UtcNow)]
+                                    : []);
                         if (method.Name == nameof(ITotpService.ValidateAsync)) { TotpChecks++; return false; }
                         throw new NotSupportedException(method.Name);
                     }));

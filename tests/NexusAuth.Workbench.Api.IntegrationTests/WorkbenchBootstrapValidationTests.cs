@@ -99,6 +99,8 @@ public sealed class WorkbenchBootstrapValidationTests
         Assert.Equal(
             new[] { OidcScopes.OpenId, OidcScopes.Profile, OidcScopes.OfflineAccess, "workbench.api" },
             client.AllowedScopes);
+        Assert.True(client.IsSystemManaged);
+        Assert.True(resource!.IsSystemManaged);
         Assert.True(client.RequirePkce);
         Assert.Equal(OAuthClientAuthenticationMethods.ClientSecretBasic, client.TokenEndpointAuthMethod);
         Assert.Single(linkedResources[clientId]);
@@ -197,7 +199,51 @@ public sealed class WorkbenchBootstrapValidationTests
         Assert.True(client.IsActive);
         Assert.Equal(OAuthClientAuthenticationMethods.ClientSecretBasic, client.TokenEndpointAuthMethod);
         Assert.True(client.VerifyClientSecret("updated-secret"));
+        Assert.True(client.IsSystemManaged);
+        Assert.True(resource!.IsSystemManaged);
         Assert.Single(linkedResources[client.Id]);
+    }
+
+    [Fact]
+    public async Task Bootstrap_refuses_to_change_an_existing_resource_audience()
+    {
+        var resource = ApiResource.Create("workbench.api", "Workbench API", "legacy.workbench.api");
+        var clientRepository = CreateRepository<IOAuthClientRepository>((method, _) =>
+            throw new NotSupportedException(method.Name));
+        var resourceRepository = CreateRepository<IApiResourceRepository>((method, args) => method.Name switch
+        {
+            "FindByNameAsync" => Task.FromResult<ApiResource?>(resource),
+            "UpdateAsync" => throw new InvalidOperationException("The audience change must fail before persistence."),
+            _ => throw new NotSupportedException(method.Name)
+        });
+        var associations = CreateRepository<IClientApiResourceRepository>((method, _) =>
+            throw new NotSupportedException(method.Name));
+        using var provider = new ServiceCollection()
+            .AddSingleton(clientRepository).AddSingleton(resourceRepository).AddSingleton(associations)
+            .BuildServiceProvider();
+        var service = new WorkbenchClientCredentialHostedService(
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            FrameworkOptions.Create(new NexusAuthClientOptions
+            {
+                ClientId = "workbench",
+                ClientSecret = "bootstrap-secret",
+                Audience = "workbench.api",
+                RedirectUri = "https://app.test/signin-oidc",
+                PostLogoutRedirectUri = "https://app.test/"
+            }),
+            FrameworkOptions.Create(new WorkbenchBootstrapOptions
+            {
+                ResourceName = "workbench.api",
+                ResourceDisplayName = "Workbench API",
+                ClientName = "Workbench"
+            }),
+            new ProductionEnvironment(),
+            NullLogger<WorkbenchClientCredentialHostedService>.Instance);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => service.StartAsync(default));
+
+        Assert.Contains("audience cannot be changed", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("legacy.workbench.api", resource.Audience);
     }
 
     private static T CreateRepository<T>(Func<MethodInfo, object?[]?, object?> handler) where T : class

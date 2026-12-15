@@ -201,6 +201,7 @@ public sealed class ScimSecurityTests : IClassFixture<ScimSecurityFactory>
     {
         using var client = CreateClient(ReadWriteToken);
         var id = await CreateUserAsync(client, UserJson("contact", active: true, email: "old@example.com"));
+        var otherId = await CreateUserAsync(client, UserJson("unrelated", active: true, email: "other@example.com"));
 
         (await client.SendAsync(ScimRequest(HttpMethod.Patch, $"/scim/v2/Users/{id}", PatchJson("""{"op":"replace","path":"title","value":"Engineer"}""")))).EnsureSuccessStatusCode();
         Assert.Null(FindUser(id).TokenInvalidBefore);
@@ -210,11 +211,14 @@ public sealed class ScimSecurityTests : IClassFixture<ScimSecurityFactory>
         Assert.NotNull(FindUser(id).TokenInvalidBefore);
         Assert.Contains(("refresh", id), factory.Revocations);
         Assert.Contains(("session", id), factory.Revocations);
+        Assert.DoesNotContain(("refresh", otherId), factory.Revocations);
+        Assert.DoesNotContain(("session", otherId), factory.Revocations);
 
         factory.Revocations.Clear();
         var replace = await client.SendAsync(ScimRequest(HttpMethod.Put, $"/scim/v2/Users/{id}", UserJson("contact", active: true, email: "new@example.com", phone: "+8613900000000")));
         replace.EnsureSuccessStatusCode();
         Assert.Contains(("session", id), factory.Revocations);
+        Assert.DoesNotContain(("session", otherId), factory.Revocations);
     }
 
     [Fact]

@@ -66,6 +66,44 @@ public sealed class InMemoryFlowStateStoreTests
     }
 
     [Fact]
+    public async Task Per_source_quota_blocks_only_the_same_source_and_is_released()
+    {
+        var clock = new ManualTimeProvider();
+        using var store = CreateStore(
+            clock,
+            capacity: 10,
+            perSourceCapacity: 2,
+            lifetime: TimeSpan.FromMinutes(10));
+        var first = new FlowState("binding-a1", SourceKey: "source-a");
+        var second = new FlowState("binding-a2", SourceKey: "source-a");
+        var third = new FlowState("binding-a3", SourceKey: "source-a");
+        var other = new FlowState("binding-b1", SourceKey: "source-b");
+
+        await store.AddAsync("state-a1", first);
+        await store.AddAsync("state-a2", second);
+
+        await Assert.ThrowsAsync<FlowStateCapacityExceededException>(
+            () => store.AddAsync("state-a3", third));
+        await store.AddAsync("state-b1", other);
+
+        Assert.Equal(
+            first,
+            await store.TryTakeAsync("state-a1", "binding-a1"));
+        await store.AddAsync("state-a3", third);
+
+        await store.RemoveAsync("state-a2");
+        await store.AddAsync(
+            "state-a4",
+            new FlowState("binding-a4", SourceKey: "source-a"));
+
+        clock.Advance(TimeSpan.FromMinutes(11));
+        clock.FireCleanupTimer();
+
+        await store.AddAsync("state-a5", new FlowState("binding-a5", SourceKey: "source-a"));
+        AssertIndexMatchesEntries(store);
+    }
+
+    [Fact]
     public async Task Timer_reclaims_expired_buckets_without_removing_active_flow()
     {
         var clock = new ManualTimeProvider();
@@ -190,12 +228,14 @@ public sealed class InMemoryFlowStateStoreTests
     private static InMemoryFlowStateStore CreateStore(
         TimeProvider clock,
         int capacity,
+        int perSourceCapacity = 100,
         TimeSpan? lifetime = null) =>
         new(
             Microsoft.Extensions.Options.Options.Create(
                 new OpenIdConnectFlowStateOptions
                 {
                     Capacity = capacity,
+                    PerSourceCapacity = perSourceCapacity,
                     Lifetime = lifetime ?? TimeSpan.FromMinutes(10),
                 }),
             clock);

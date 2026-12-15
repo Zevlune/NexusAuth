@@ -382,6 +382,7 @@ Workbench API 启动时由 [`WorkbenchClientCredentialHostedService`](../admin/s
 - 客户端能力：grant 始终为 `authorization_code` + `refresh_token`，`require_pkce=true`，token 端点认证固定为 `client_secret_basic`，scope 为静态的 `openid profile offline_access` 加上 `Auth:Audience`，回调取 `Auth:RedirectUri`、登出回调取 `Auth:PostLogoutRedirectUri`。
 - 关联关系：把该客户端与该 resource 关联，使签发的 access token 带正确 `aud`。
 - 密钥同步：如果数据库里的客户端密钥与 `Auth:ClientSecret` 不一致，会用配置值替换共享密钥哈希并标注来源，因此改密钥只需改配置再重启，不用手工改库。
+- 只读保护：Bootstrap 会把自身的客户端和资源标记为系统托管。管理 API 拒绝对它们更新、启停、删除、分配资源或生成/重置凭据；如需更换 audience，必须通过单独的数据迁移处理，不能依赖管理页面。
 
 注意：`openid`、`profile`、`offline_access` 是客户端静态 scope，不会被当作 API resource。Bootstrap 只登记 Workbench 自己的资源，其他应用和资源请在 Dashboard 里登记。
 
@@ -477,7 +478,7 @@ Dashboard 不读取或转发 access token，仍只通过同源 Cookie 调用 `/a
 - access token 距过期**超过 1 分钟**：调用 introspection，确认 token 仍 active、主体与当前用户一致、客户端是 Workbench 客户端。不满足则拒绝 Principal 并清 Cookie。
 - access token 距过期**不超过 1 分钟**：用 refresh token 刷新，再对新 token introspection 复检，然后保存轮换后的 access/refresh token，并把 Cookie 会话续到新的 24 小时窗口。
 - 刷新采用单飞（single-flight）合并：并发请求共享同一次刷新结果，避免同一 refresh token 被并发消费。
-- token 缺失、格式错误、用户不匹配、introspection 失败或 refresh 失败：拒绝并清 Cookie，前端下次受保护请求收到 401 后回登录页。
+- 令牌缺失、格式错误、用户不匹配、内省明确失效或刷新失败时，拒绝请求并清除 Cookie。未进入刷新窗口的令牌遇到网络中断、超时、HTTP 429 或 5xx 时，拒绝当次请求，保留原 Cookie 供重试。
 
 ### 7.4 退出
 
@@ -533,7 +534,7 @@ Dashboard 的菜单和路由都由 `src/api/auth.ts` 里的菜单定义动态生
 - **吊销 token**：`POST /api/users/{id}/revoke-tokens`，吊销该用户在所有客户端的访问令牌、刷新令牌和 SSO 会话，但不禁用账号；用户可重新登录，重新启用账号不会恢复旧令牌。
 - **删除**：`DELETE /api/users/{id}`，同时作废 token 和会话。
 
-所有 `/api/users` 操作统一受第 10 节的 Workbench 默认访问策略保护；默认授权 handler 要求操作者是数据库中启用的系统账号（`IsActive=true` 且 `IsSystemAccount=true`）。系统账号对象不能被这些接口修改、禁用、重置密码、删除或吊销，该对象保护由用户管理服务执行，控制器不再重复判定操作者权限。详见 [10. 权限边界](#10-权限边界)。
+所有 `/api/users` 操作统一受第 10 节的 Workbench 默认访问策略保护；默认授权 handler 要求操作者是数据库中启用的系统账号（`IsActive=true` 且 `IsSystemAccount=true`）。管理员可以撤销系统账号的令牌与会话，系统账号仍禁止修改、禁用、重置密码或删除，该对象保护由用户管理服务执行，控制器不再重复判定操作者权限。详见 [10. 权限边界](#10-权限边界)。
 
 ### 9.2 Passkey 凭据查看与撤销
 
@@ -548,7 +549,7 @@ Dashboard 的菜单和路由都由 `src/api/auth.ts` 里的菜单定义动态生
 - **新增**：`/oauth/client-management/create`。填 Client ID、应用名称、描述，选择允许的 scope、允许的 grant type、关联的服务资源，填登录回调地址和登出回调地址，选认证方式（`client_secret_basic`、`client_secret_post`、`client_secret_jwt`、`private_key_jwt`），设置是否启用 PKCE 和应用状态。选 `private_key_jwt` 时提供 JWKS/JWKS URI，或让后端自动生成 RSA 密钥对（自动生成的私钥明文只在创建后显示一次）；`client_secret_jwt` 属于对称密钥方式，不涉及自动生成 RSA/JWKS。
 - **编辑**：`/oauth/client-management/edit/:id`。可改名称、描述、scope、grant、服务资源、回调、认证方式、JWKS 和状态；Client ID 创建后不可改。
 - **生成/重置密钥**：对应 `POST /api/clients/{id}/credentials` 与 `.../credentials/reset`。**新密钥只在操作成功时展示一次**，重置会让旧密钥立即失效。自动生成 JWKS 时，私钥明文也只在创建后显示一次。
-- **删除**：`DELETE /api/clients/{id}`。
+- **删除**：`DELETE /api/clients/{id}`。会在同一事务中清理未使用授权码、refresh token、设备授权、consent grant 和资源关联；系统托管客户端拒绝修改和删除。
 
 当前 Host 的 `private_key_jwt` 校验只读取已登记的 JWKS，不会下载 JWKS URI；虽然表单提供 URI 输入，仅配置 URI 的客户端仍无法完成认证。请使用 JWKS 或自动生成方式，详见 [Host 使用手册](NexusAuth.Host使用手册.md#13-已知限制)。
 
@@ -557,9 +558,9 @@ Dashboard 的菜单和路由都由 `src/api/auth.ts` 里的菜单定义动态生
 入口：“应用中心 → 服务资源”（`/oauth/api-resource-management`）。
 
 - **新增资源**：填服务唯一标识（Name）、显示名称、Audience、状态、描述。
-- **编辑/启停**：`PUT /api/api-resources/{id}`、`PATCH /api/api-resources/{id}/status`。
-- **删除**：`DELETE /api/api-resources/{id}`。
-- 在应用管理里把资源关联给客户端后，签发 token 的 `aud` 才会使用该资源的 Audience。Workbench 自身的资源由 Bootstrap 自动维护，一般不需要手工改。
+- **编辑/启停**：`PUT /api/api-resources/{id}`、`PATCH /api/api-resources/{id}/status`。Audience 创建后不可修改。
+- **删除**：`DELETE /api/api-resources/{id}`。同一事务会移除所有客户端上的对应 scope 和资源关联，并撤销 scope 精确包含该 audience 的 refresh token、授权码、设备授权与 consent grant；之后以相同 audience 重建资源不会恢复旧授权。包含该 audience 的整条 consent grant 会被删除，标准 OIDC scope 不受影响。
+- 在应用管理里把资源关联给客户端后，签发 token 的 `aud` 才会使用该资源的 Audience。Workbench 自身的资源由 Bootstrap 自动维护，在管理 API 中只读；更换其 audience 需要单独的数据迁移。
 
 ### 9.5 登录记录（审计）
 
@@ -620,7 +621,7 @@ Workbench API 站点采用**默认拒绝**的授权边界。这些注册仅在 `
 - `/api/login-audits`、`/api/scim-credentials`、`/api/open-api-credentials`；
 - `/api/users`、`/api/users/{id}/passkeys`。
 
-管理控制器不再分别硬编码旧的 Administrator 策略，也不再在 action 内重复执行管理员判定。系统账号对象本身不可被这些用户管理接口修改、禁用、重置密码、删除或吊销的保护仍由用户管理服务执行。
+管理控制器不再分别硬编码旧的 Administrator 策略，也不再在 action 内重复执行管理员判定。用户管理服务允许撤销系统账号令牌，继续保护系统账号免受编辑、禁用、重置密码和删除操作。
 
 授权相关类型分别位于 `admin/src/NexusAuth.Workbench.Api/Authorization/` 下的同名文件中，命名空间为 `NexusAuth.Workbench.Api.Authorization`。以下示例需引入该命名空间。
 

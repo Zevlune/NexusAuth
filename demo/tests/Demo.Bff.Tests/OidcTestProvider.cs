@@ -77,6 +77,8 @@ internal sealed class OidcTestProvider : HttpMessageHandler
 
     public RefreshIdentityFailure? RefreshFailure { get; set; }
 
+    public bool RejectRefresh { get; set; }
+
     public string? ExpectedNonce { get; private set; }
 
     public string? ExpectedCodeChallenge { get; private set; }
@@ -86,6 +88,8 @@ internal sealed class OidcTestProvider : HttpMessageHandler
     public int AuthorizationCodeRequests { get; private set; }
 
     public int RefreshRequests { get; private set; }
+
+    public int RevocationRequests { get; private set; }
 
     public string? LastValidatedClientAuthentication { get; private set; }
 
@@ -135,7 +139,10 @@ internal sealed class OidcTestProvider : HttpMessageHandler
             return UserInfo(request);
 
         if (request.Method == HttpMethod.Post && path == "/revoke")
+        {
+            RevocationRequests++;
             return new HttpResponseMessage(HttpStatusCode.OK);
+        }
 
         unexpectedRequests.Add($"{request.Method} {request.RequestUri}");
         return Error(HttpStatusCode.NotFound);
@@ -231,6 +238,9 @@ internal sealed class OidcTestProvider : HttpMessageHandler
     private HttpResponseMessage RefreshToken(IReadOnlyDictionary<string, string> form)
     {
         RefreshRequests++;
+
+        if (RejectRefresh)
+            return Error(HttpStatusCode.Unauthorized, "invalid_grant");
 
         if (!string.Equals(form.GetValueOrDefault("refresh_token"), InitialRefreshToken, StringComparison.Ordinal))
             return Error(HttpStatusCode.BadRequest, "invalid_grant");

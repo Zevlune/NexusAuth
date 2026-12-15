@@ -8,7 +8,7 @@
     <div class="history-header"><h1 id="consents-title">应用授权</h1><p>撤销后该应用需要重新获得同意，其刷新令牌也会被撤销；已签发的访问令牌可能在到期前仍有效。</p></div>
     @if (Model.Grants.Count == 0)
     {
-        <p class="empty">暂无已记住的应用授权。</p>
+        <p class="empty">暂无可撤销的应用授权。</p>
     }
     else
     {

@@ -7,15 +7,21 @@ public class ScimCredentialService(IScimServicePrincipalCredentialRepository cre
     public async Task<bool> ValidateAsync(string rawToken, string requiredScope, CancellationToken ct = default) =>
         await AuthorizeAsync(rawToken, requiredScope, ct) == ScimCredentialValidationResult.Granted;
 
-    public async Task<ScimCredentialValidationResult> AuthorizeAsync(string rawToken, string requiredScope, CancellationToken ct = default)
+    public async Task<ScimCredentialValidationResult> AuthorizeAsync(string rawToken, string requiredScope, CancellationToken ct = default) =>
+        (await AuthenticateAsync(rawToken, requiredScope, ct)).Result;
+
+    public async Task<ScimCredentialAuthorization> AuthenticateAsync(string rawToken, string requiredScope, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(rawToken)) return ScimCredentialValidationResult.InvalidToken;
+        if (string.IsNullOrWhiteSpace(rawToken))
+            return new ScimCredentialAuthorization(ScimCredentialValidationResult.InvalidToken);
         var now = DateTimeOffset.UtcNow;
         var credential = await credentialRepository.FindByTokenHashAsync(ScimServicePrincipalCredential.Hash(rawToken), ct);
-        if (credential is null || !credential.CanAuthenticate(now)) return ScimCredentialValidationResult.InvalidToken;
-        if (!credential.Scopes.Contains(requiredScope, StringComparer.Ordinal)) return ScimCredentialValidationResult.InsufficientScope;
+        if (credential is null || !credential.CanAuthenticate(now))
+            return new ScimCredentialAuthorization(ScimCredentialValidationResult.InvalidToken);
+        if (!credential.Scopes.Contains(requiredScope, StringComparer.Ordinal))
+            return new ScimCredentialAuthorization(ScimCredentialValidationResult.InsufficientScope);
         await credentialRepository.RecordUseAsync(credential.Id, now, ct);
-        return ScimCredentialValidationResult.Granted;
+        return new ScimCredentialAuthorization(ScimCredentialValidationResult.Granted, credential.Id);
     }
 
     public async Task<ScimCredentialCreated> CreateAsync(string name, IReadOnlyCollection<string>? scopes, DateTimeOffset? expiresAt, CancellationToken ct = default)

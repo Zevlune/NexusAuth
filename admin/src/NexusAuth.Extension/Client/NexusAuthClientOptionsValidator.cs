@@ -44,6 +44,7 @@ internal sealed class NexusAuthClientOptionsValidator(
             errors.Add($"{sectionPath}:ValidAlgorithms must contain at least one algorithm.");
 
         ValidateSession(options.Session);
+        ValidateBrowserRequests(options.BrowserRequests);
         ValidateCluster(options);
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
 
@@ -102,6 +103,22 @@ internal sealed class NexusAuthClientOptionsValidator(
                 && string.IsNullOrWhiteSpace(value.Redis.Configuration)
                 && string.IsNullOrWhiteSpace(flowRedisOptions.Value.Configuration))
                 errors.Add($"{sectionPath}:Redis:Configuration is required when a Redis provider is selected and no IConnectionMultiplexer is registered.");
+        }
+
+        void ValidateBrowserRequests(NexusAuthBrowserRequestOptions browserRequests)
+        {
+            foreach (var origin in browserRequests.AllowedOrigins)
+            {
+                if (!NexusAuthBrowserRequestValidator.TryNormalizeOrigin(
+                        origin,
+                        allowPath: false,
+                        out _))
+                {
+                    errors.Add(
+                        $"{sectionPath}:BrowserRequests:AllowedOrigins must contain absolute HTTP(S) origins without paths, queries, fragments, or user info.");
+                    return;
+                }
+            }
         }
     }
 }

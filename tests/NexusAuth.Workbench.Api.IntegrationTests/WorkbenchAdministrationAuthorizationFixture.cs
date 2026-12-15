@@ -27,6 +27,7 @@ using NexusAuth.Domain.AggregateRoots.Users;
 using NexusAuth.Domain.Repositories;
 using NexusAuth.Shared.OAuth;
 using NexusAuth.Workbench.Api;
+using NexusAuth.Workbench.Api.Audit;
 
 namespace NexusAuth.Workbench.Api.IntegrationTests;
 
@@ -49,6 +50,7 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
     private readonly Dictionary<Guid, User> users;
     private readonly HashSet<string> blacklistedJtis = new(StringComparer.Ordinal);
     private readonly TestTokenClient tokenClient;
+    private readonly WorkbenchAuditCollector auditLog = new();
     private int userLookupCount;
     private int grantStateActive = 1;
 
@@ -107,6 +109,9 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
 
             builder.ConfigureServices(services =>
             {
+                Replace<IWorkbenchAdministrativeAuditSink>(
+                    services,
+                    new RecordingWorkbenchAuditSink(auditLog));
                 Replace(services, RecordingDispatchProxy.Create<IUserRepository>((method, args) =>
                 {
                     if (method.Name != nameof(IUserRepository.FindByIdAsync))
@@ -174,11 +179,13 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
 
     public int UserLookupCount => Volatile.Read(ref userLookupCount);
 
-    public HttpClient CreateAnonymousClient() =>
+    internal WorkbenchAuditCollector AuditLog => auditLog;
+
+    public HttpClient CreateAnonymousClient(string baseAddress = "https://localhost") =>
         factory.CreateClient(new WebApplicationFactoryClientOptions
         {
             AllowAutoRedirect = false,
-            BaseAddress = new Uri("https://localhost"),
+            BaseAddress = new Uri(baseAddress),
         });
 
     public HttpClient CreateBearerClient(Guid userId, string? clientId = ClientId)

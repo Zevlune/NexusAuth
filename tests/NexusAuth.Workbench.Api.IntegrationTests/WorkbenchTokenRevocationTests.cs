@@ -199,6 +199,7 @@ public sealed class WorkbenchTokenRevocationTests
                 .Get(WorkbenchAuthenticationDefaults.CookieScheme);
             var ticket = new AuthenticationTicket(principal, properties, WorkbenchAuthenticationDefaults.CookieScheme);
             client.DefaultRequestHeaders.Add("Cookie", options.Cookie.Name + "=" + options.TicketDataFormat.Protect(ticket));
+            client.DefaultRequestHeaders.Add("Origin", "https://dashboard.example.test");
             return client;
         }
 

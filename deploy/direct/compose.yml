@@ -1,8 +1,10 @@
 name: nexusauth-direct
 
+# Production template. Terminate TLS at a trusted ingress proxy attached to the
+# internal proxy networks below; published HTTP ports bind to loopback only.
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     env_file:
       - path: ./postgres.env
         format: raw
@@ -22,30 +24,33 @@ services:
     restart: unless-stopped
 
   sso:
-    image: nexusauth-host:latest
+    image: ${NEXUSAUTH_HOST_IMAGE:?Set NEXUSAUTH_HOST_IMAGE to an immutable image reference}
     env_file:
       - path: ./sso.env
         format: raw
     ports:
-      - "5100:8080"
+      - "127.0.0.1:5100:8080"
     volumes:
       - ./sso.appsettings.json:/app/appsettings.json:ro
       - signing-data:/app/App_Data
-      - sso-protection:/root/.aspnet/DataProtection-Keys
+      - sso-protection:/home/app/.aspnet/DataProtection-Keys
       - ./signing:/run/secrets:ro
+    networks:
+      - default
+      - sso-proxy
     depends_on:
       db:
         condition: service_healthy
     restart: unless-stopped
 
   admin-api:
-    image: nexusauth-workbench-api:latest
+    image: ${NEXUSAUTH_WORKBENCH_API_IMAGE:?Set NEXUSAUTH_WORKBENCH_API_IMAGE to an immutable image reference}
     env_file:
       - path: ./workbench.env
         format: raw
     volumes:
       - ./workbench.appsettings.json:/app/appsettings.Production.json:ro
-      - workbench-protection:/root/.aspnet/DataProtection-Keys
+      - workbench-protection:/home/app/.aspnet/DataProtection-Keys
     networks:
       - default
       - workbench-proxy
@@ -57,9 +62,9 @@ services:
     restart: unless-stopped
 
   dashboard:
-    image: nexusauth-workbench-dashboard:latest
+    image: ${NEXUSAUTH_WORKBENCH_DASHBOARD_IMAGE:?Set NEXUSAUTH_WORKBENCH_DASHBOARD_IMAGE to an immutable image reference}
     ports:
-      - "5560:80"
+      - "127.0.0.1:5560:80"
     networks:
       - workbench-edge
       - workbench-proxy
@@ -70,6 +75,13 @@ services:
 
 networks:
   default:
+  # Attach only the TLS-terminating ingress proxy to the internal proxy
+  # networks. Keep these subnets aligned with the mounted appsettings.
+  sso-proxy:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${NEXUSAUTH_SSO_PROXY_SUBNET:-172.30.57.0/28}
   # The Dashboard nginx is the only workload on this network besides the
   # Workbench API, which trusts X-Forwarded-For only from this subnet. Keep it
   # equal to Security:KnownNetworks in the mounted Workbench appsettings.

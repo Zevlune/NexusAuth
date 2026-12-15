@@ -90,6 +90,103 @@ public sealed class RedisFlowStateStoreTests
     }
 
     [RedisFlowFact]
+    public async Task Per_source_quota_is_shared_across_replicas_and_released_on_consume_or_remove()
+    {
+        var prefix = NewPrefix();
+        var dataProtection = new EphemeralDataProtectionProvider();
+        using var first = CreateProvider(
+            prefix,
+            capacity: 10,
+            perSourceCapacity: 2,
+            dataProtection: dataProtection);
+        using var second = CreateProvider(
+            prefix,
+            capacity: 10,
+            perSourceCapacity: 2,
+            dataProtection: dataProtection);
+        using var firstScope = first.CreateScope();
+        using var secondScope = second.CreateScope();
+        var firstStore = firstScope.ServiceProvider.GetRequiredService<IFlowStateStore>();
+        var secondStore = secondScope.ServiceProvider.GetRequiredService<IFlowStateStore>();
+        var firstFlow = new FlowState("binding-a1", SourceKey: "source-a");
+        var secondFlow = new FlowState("binding-a2", SourceKey: "source-a");
+        var database = first
+            .GetRequiredService<IConnectionMultiplexer>()
+            .GetDatabase();
+        var sourceUsageKey = SourceUsageKey(prefix);
+
+        await firstStore.AddAsync("state-a1", firstFlow);
+        await secondStore.AddAsync("state-a2", secondFlow);
+
+        await Assert.ThrowsAsync<FlowStateCapacityExceededException>(
+            () => secondStore.AddAsync(
+                "state-a3",
+                new FlowState("binding-a3", SourceKey: "source-a")));
+        await firstStore.AddAsync(
+            "state-b1",
+            new FlowState("binding-b1", SourceKey: "source-b"));
+        Assert.Equal(
+            2,
+            (long)await database.HashGetAsync(
+                sourceUsageKey,
+                HashBinding("source-a")));
+
+        Assert.Null(await secondStore.TryTakeAsync("state-a1", "wrong-binding"));
+        Assert.Equal(
+            2,
+            (long)await database.HashGetAsync(
+                sourceUsageKey,
+                HashBinding("source-a")));
+        Assert.Equal(
+            firstFlow,
+            await secondStore.TryTakeAsync("state-a1", "binding-a1"));
+        Assert.Equal(
+            1,
+            (long)await database.HashGetAsync(
+                sourceUsageKey,
+                HashBinding("source-a")));
+
+        await firstStore.RemoveAsync("state-a2");
+        Assert.False(await database.HashExistsAsync(
+            sourceUsageKey,
+            HashBinding("source-a")));
+        await secondStore.AddAsync(
+            "state-a3",
+            new FlowState("binding-a3", SourceKey: "source-a"));
+    }
+
+    [RedisFlowFact]
+    public async Task Expired_source_flows_release_quota_during_cleanup()
+    {
+        var prefix = NewPrefix();
+        using var provider = CreateProvider(prefix, capacity: 10, perSourceCapacity: 1);
+        using var scope = provider.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<IFlowStateStore>();
+        var database = provider
+            .GetRequiredService<IConnectionMultiplexer>()
+            .GetDatabase();
+        var recordsKey = RecordsKey(prefix);
+        var expiriesKey = ExpiriesKey(prefix);
+        var sourceUsageKey = SourceUsageKey(prefix);
+
+        await store.AddAsync(
+            "expired-source",
+            new FlowState("expired-binding", SourceKey: "source-expiring"));
+        await database.SortedSetAddAsync(expiriesKey, "expired-source", 0);
+
+        await store.AddAsync(
+            "replacement-source",
+            new FlowState("replacement-binding", SourceKey: "source-expiring"));
+
+        Assert.False(await database.HashExistsAsync(recordsKey, "expired-source"));
+        Assert.Equal(
+            1,
+            (long)await database.HashGetAsync(
+                sourceUsageKey,
+                HashBinding("source-expiring")));
+    }
+
+    [RedisFlowFact]
     public async Task Raw_v2_binding_record_is_consumable_once_with_null_extras()
     {
         var prefix = NewPrefix();
@@ -542,6 +639,7 @@ public sealed class RedisFlowStateStoreTests
     private static ServiceProvider CreateProvider(
         string prefix,
         int capacity = 10_000,
+        int perSourceCapacity = 100,
         TimeSpan? lifetime = null,
         IDataProtectionProvider? dataProtection = null)
     {
@@ -551,6 +649,7 @@ public sealed class RedisFlowStateStoreTests
         services.Configure<OpenIdConnectFlowStateOptions>(options =>
         {
             options.Capacity = capacity;
+            options.PerSourceCapacity = perSourceCapacity;
             options.Lifetime = lifetime ?? TimeSpan.FromMinutes(1);
         });
         services
@@ -583,6 +682,9 @@ public sealed class RedisFlowStateStoreTests
 
     private static RedisKey ExpiriesKey(string prefix) =>
         $"{{{prefix}}}:v2:expiries";
+
+    private static RedisKey SourceUsageKey(string prefix) =>
+        $"{{{prefix}}}:v2:sources";
 
     private static RedisKey LegacyRecordsKey(string prefix) =>
         $"{{{prefix}}}:records";

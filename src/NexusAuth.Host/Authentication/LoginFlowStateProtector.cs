@@ -12,7 +12,18 @@ public sealed record PendingLoginFlowState(
     long AuthenticatedAtUnixSeconds,
     string AuthenticationMethods = "pwd",
     string? EnrollmentProtectedSecret = null,
-    long? TokenEpoch = null);
+    long? TokenEpoch = null,
+    long? EnrollmentExpiresAtUtcTicks = null,
+    string? EnrollmentFactorState = null)
+{
+    public bool IsEnrollmentAuthorizationValid(DateTimeOffset now) =>
+        UserId != Guid.Empty
+        && !string.IsNullOrWhiteSpace(EnrollmentProtectedSecret)
+        && TokenEpoch.HasValue
+        && EnrollmentExpiresAtUtcTicks is > 0
+        && now.UtcTicks < EnrollmentExpiresAtUtcTicks.Value
+        && !string.IsNullOrWhiteSpace(EnrollmentFactorState);
+}
 
 public class LoginFlowStateProtector : ILoginFlowStateProtector
 {

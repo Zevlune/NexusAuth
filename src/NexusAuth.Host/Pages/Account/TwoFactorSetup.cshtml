@@ -27,6 +27,10 @@ else
     @if (Model.Enrollment is { } enrollment)
     {
         <p>在身份验证器中输入密钥 <code>@enrollment.ManualEntryKey</code>，或<a href="@enrollment.OtpauthUri">打开身份验证器</a>。</p>
+        @if (Model.EnrollmentExpiresAt is { } expiresAt)
+        {
+            <p>本次登记授权有效至 @expiresAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")。</p>
+        }
         <form method="post"><label for="Code">六位动态验证码</label><br /><input asp-for="Code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required /><br /><button type="submit">确认绑定并登录</button></form>
     }
     <p><a href="/account/login">返回登录</a></p>

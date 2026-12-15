@@ -9,6 +9,7 @@ namespace NexusAuth.Host.Controllers;
 
 [ApiController]
 [Route("scim/v2")]
+[ScimWriteAudit]
 public sealed class ScimController(IScimUserService scimUserService) : ControllerBase
 {
     private const string ScimContentType = "application/scim+json";
@@ -52,7 +53,7 @@ public sealed class ScimController(IScimUserService scimUserService) : Controlle
     {
         try
         {
-            var list = await scimUserService.ListAsync(filter, startIndex, count, ct);
+            var list = await scimUserService.ListAsync(CredentialId, filter, startIndex, count, ct);
             return Scim(new { schemas = new[] { ListSchema }, totalResults = list.TotalResults, startIndex = list.StartIndex, itemsPerPage = list.Resources.Count, Resources = list.Resources.Select(ToResponse) });
         }
         catch (ScimOperationException exception) { return ScimError(exception); }
@@ -63,7 +64,7 @@ public sealed class ScimController(IScimUserService scimUserService) : Controlle
     [ScimAuthorize("scim:read")]
     public async Task<IActionResult> GetUser(Guid id, CancellationToken ct)
     {
-        var user = await scimUserService.FindAsync(id, ct);
+        var user = await scimUserService.FindAsync(CredentialId, id, ct);
         return user is null ? UserNotFound() : ScimUser(user);
     }
 
@@ -75,7 +76,8 @@ public sealed class ScimController(IScimUserService scimUserService) : Controlle
         {
             EnsureSinglePrimaryValue(request.Emails, "emails");
             EnsureSinglePrimaryValue(request.PhoneNumbers, "phoneNumbers");
-            var user = await scimUserService.CreateAsync(ToInput(request), ct);
+            var user = await scimUserService.CreateAsync(CredentialId, ToInput(request), ct);
+            HttpContext.Items[ScimWriteAuditAttribute.CreatedUserKey] = user.Id;
             Response.Headers.Location = $"{Request.Scheme}://{Request.Host}/scim/v2/Users/{user.Id}";
             return Scim(ToResponse(user), 201, user);
         }
@@ -92,7 +94,7 @@ public sealed class ScimController(IScimUserService scimUserService) : Controlle
         {
             EnsureSinglePrimaryValue(request.Emails, "emails");
             EnsureSinglePrimaryValue(request.PhoneNumbers, "phoneNumbers");
-            var user = await scimUserService.ReplaceAsync(id, ToInput(request), Request.Headers.IfMatch, ct);
+            var user = await scimUserService.ReplaceAsync(CredentialId, id, ToInput(request), Request.Headers.IfMatch, ct);
             return user is null ? UserNotFound() : ScimUser(user);
         }
         catch (ScimOperationException exception) { return ScimError(exception); }
@@ -108,7 +110,7 @@ public sealed class ScimController(IScimUserService scimUserService) : Controlle
         {
             var operations = request.Operations?.Select(operation => new ScimPatchOperation(operation.Op ?? "", operation.Path, operation.Value)).ToArray() ?? [];
             if (operations.Length == 0) return ScimError(400, "invalidValue", "PATCH Operations is required.");
-            var user = await scimUserService.PatchAsync(id, operations, Request.Headers.IfMatch, ct);
+            var user = await scimUserService.PatchAsync(CredentialId, id, operations, Request.Headers.IfMatch, ct);
             return user is null ? UserNotFound() : ScimUser(user);
         }
         catch (ScimOperationException exception) { return ScimError(exception); }
@@ -122,13 +124,19 @@ public sealed class ScimController(IScimUserService scimUserService) : Controlle
     {
         try
         {
-            return await scimUserService.DeleteAsync(id, Request.Headers.IfMatch, ct) ? NoContent() : UserNotFound();
+            return await scimUserService.DeleteAsync(CredentialId, id, Request.Headers.IfMatch, ct) ? NoContent() : UserNotFound();
         }
         catch (ScimOperationException exception) { return ScimError(exception); }
         catch (DbUpdateConcurrencyException) { return ScimError(412, null, "The resource changed before the operation completed."); }
     }
 
     private IActionResult ScimUser(ScimUser user) => Scim(ToResponse(user), 200, user);
+    private Guid CredentialId => HttpContext.Items.TryGetValue(ScimAuthorizeAttribute.CredentialIdItemKey, out var value)
+        && value is Guid credentialId
+        && credentialId != Guid.Empty
+        ? credentialId
+        : throw new InvalidOperationException("The authenticated SCIM credential is missing.");
+
     private IActionResult Scim(object value, int status = 200, ScimUser? user = null)
     {
         if (user is not null) Response.Headers.ETag = ScimUserService.Version(user);

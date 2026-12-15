@@ -166,10 +166,7 @@ public class DeviceAuthorizationService(
             if (consumed is null || !consumed.UserId.HasValue)
                 return DeviceAuthorizationPollResult.Failure("invalid_grant", "The device code has already been used.");
 
-            if (!await IsActiveUserAsync(consumed.UserId.Value, ct))
-                return DeviceAuthorizationPollResult.Failure("invalid_grant", "The user account is no longer active.");
-
-            return DeviceAuthorizationPollResult.Success(consumed.UserId.Value, consumed.ClientId, consumed.Scope);
+            return await CreateActiveUserPollResultAsync(consumed.UserId.Value, consumed.ClientId, consumed.Scope, consumed.AuthorizedAt, ct);
         }
 
         if (authorization.Status == Domain.Entities.DeviceAuthorizationStatus.Denied)
@@ -252,7 +249,7 @@ public class DeviceAuthorizationService(
                         DateTimeOffset.UtcNow,
                         ct);
                     return consumed?.UserId is { } userId
-                        ? await CreateActiveUserPollResultAsync(userId, consumed.ClientId, consumed.Scope, ct)
+                        ? await CreateActiveUserPollResultAsync(userId, consumed.ClientId, consumed.Scope, consumed.AuthorizedAt, ct)
                         : DeviceAuthorizationPollResult.Failure("invalid_grant", "The device code has already been used.");
                 }
 
@@ -293,10 +290,11 @@ public class DeviceAuthorizationService(
         Guid userId,
         string clientId,
         string scope,
+        DateTimeOffset? authorizedAt,
         CancellationToken ct)
     {
         return await IsActiveUserAsync(userId, ct)
-            ? DeviceAuthorizationPollResult.Success(userId, clientId, scope)
+            ? DeviceAuthorizationPollResult.Success(userId, clientId, scope, authorizedAt)
             : DeviceAuthorizationPollResult.Failure("invalid_grant", "The user account is no longer active.");
     }
 

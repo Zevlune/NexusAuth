@@ -21,6 +21,7 @@ Host 的启动流程不要求启动 Workbench 或 Dashboard。Workbench 手册�
 | [Workbench API 统一登录接入模板](Workbench-API统一登录接入模板.md) | 复用 .NET 接入扩展与 BFF 登录流程 |
 | [Dashboard 统一登录接入模板](Workbench-Dashboard统一登录接入模板.md) | 前端登录路由、同源代理和回调处理 |
 | [APISIX 网关对接手册](13-APISIX网关对接手册.md) | 外置网关认证模式与信任边界 |
+| [资源、客户端与系统托管对象管理加固](2026-12-15-资源与客户端管理加固说明.md) | API 资源删除清理、audience 不可变、托管对象只读与历史授权升级 |
 | [UTC 时间戳发布检查](utc-timestamp-release-check.md) | 持久化与 API 时间格式的发布检查 |
 | [2026-10-23 未关闭 Issue 排期](open-issue-triage-2026-10-23.md) | 29 个开放 Issue 的优先级、本轮修复与后续范围 |
 

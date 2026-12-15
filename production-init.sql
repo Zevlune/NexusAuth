@@ -27,6 +27,7 @@ CREATE TABLE nexusauth.users (
     id              uuid            NOT NULL,
     username        varchar(100)    NOT NULL,
     external_id     varchar(256),
+    provisioned_by_credential_id uuid,
     password_hash   varchar(256)    NOT NULL,
     email           varchar(256),
     phone_number    varchar(20),
@@ -55,7 +56,14 @@ CREATE TABLE nexusauth.users (
 );
 
 CREATE UNIQUE INDEX ix_users_username ON nexusauth.users (username);
-CREATE UNIQUE INDEX ix_users_external_id ON nexusauth.users (external_id) WHERE external_id IS NOT NULL;
+CREATE UNIQUE INDEX ix_users_external_id ON nexusauth.users (external_id)
+    WHERE external_id IS NOT NULL AND provisioned_by_credential_id IS NULL;
+CREATE UNIQUE INDEX ix_users_provisioned_by_credential_id_external_id
+    ON nexusauth.users (provisioned_by_credential_id, external_id)
+    WHERE provisioned_by_credential_id IS NOT NULL AND external_id IS NOT NULL;
+CREATE INDEX ix_users_provisioned_by_credential_id
+    ON nexusauth.users (provisioned_by_credential_id)
+    WHERE provisioned_by_credential_id IS NOT NULL;
 CREATE UNIQUE INDEX ix_users_email ON nexusauth.users (email) WHERE email IS NOT NULL;
 CREATE UNIQUE INDEX ix_users_phone_number ON nexusauth.users (phone_number) WHERE phone_number IS NOT NULL;
 
@@ -422,6 +430,12 @@ CREATE UNIQUE INDEX ix_scim_service_principal_credentials_name
 CREATE UNIQUE INDEX ix_scim_service_principal_credentials_token_hash
     ON nexusauth.scim_service_principal_credentials (token_hash);
 
+ALTER TABLE nexusauth.users ADD CONSTRAINT fk_users_provisioned_by_credential
+    FOREIGN KEY (provisioned_by_credential_id) REFERENCES nexusauth.scim_service_principal_credentials (id)
+    ON DELETE SET NULL;
+COMMENT ON COLUMN nexusauth.users.provisioned_by_credential_id IS
+    'SCIM credential that provisioned and owns this user. NULL users are outside every SCIM credential scope.';
+
 -- ============================================================
 -- open_api_credentials
 -- Machine bearer credentials for the read-only Open API. The raw token is
@@ -632,5 +646,38 @@ CREATE INDEX IF NOT EXISTS ix_email_verification_challenges_expires_at
     ON nexusauth.email_verification_challenges (expires_at);
 CREATE INDEX IF NOT EXISTS ix_email_verification_challenges_email_expires_at
     ON nexusauth.email_verification_challenges (normalized_email, expires_at);
+
+-- Administrative audit metadata
+CREATE TABLE IF NOT EXISTS nexusauth.administrative_audit_logs (
+    id              uuid            NOT NULL,
+    occurred_at     timestamptz     NOT NULL,
+    audit_outcome   varchar(16)     NOT NULL,
+    audit_action    varchar(128)    NOT NULL,
+    actor_id        uuid,
+    authentication  varchar(16)     NOT NULL,
+    http_method     varchar(8)      NOT NULL,
+    status_code     integer         NOT NULL,
+    target_id       uuid,
+    credential_id   uuid,
+    route           varchar(256)    NOT NULL,
+    trace_id        varchar(128)    NOT NULL,
+    CONSTRAINT pk_administrative_audit_logs PRIMARY KEY (id),
+    CONSTRAINT ck_administrative_audit_logs_outcome
+        CHECK (audit_outcome IN ('Succeeded', 'Denied', 'Failed', 'Faulted')),
+    CONSTRAINT ck_administrative_audit_logs_authentication
+        CHECK (authentication IN ('Bearer', 'Cookie', 'Anonymous', 'Unknown')),
+    CONSTRAINT ck_administrative_audit_logs_http_method
+        CHECK (http_method IN ('POST', 'PUT', 'PATCH', 'DELETE')),
+    CONSTRAINT ck_administrative_audit_logs_status_code
+        CHECK (status_code BETWEEN 100 AND 599)
+);
+
+CREATE INDEX IF NOT EXISTS ix_administrative_audit_logs_occurred_at
+    ON nexusauth.administrative_audit_logs (occurred_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS ix_administrative_audit_logs_action_occurred_at
+    ON nexusauth.administrative_audit_logs (audit_action, occurred_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS ix_administrative_audit_logs_actor_occurred_at
+    ON nexusauth.administrative_audit_logs (actor_id, occurred_at DESC, id DESC)
+    WHERE actor_id IS NOT NULL;
 
 COMMIT;

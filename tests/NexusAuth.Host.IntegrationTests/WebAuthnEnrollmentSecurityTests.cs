@@ -25,7 +25,8 @@ namespace NexusAuth.Host.IntegrationTests;
 public sealed class WebAuthnEnrollmentSecurityTests
 {
     private const string LegacyPurpose = "WebAuthnNexusAuth.PasskeyEnrollment.v1";
-    private const string CurrentPurpose = "WebAuthnNexusAuth.PasskeyEnrollment.v2";
+    private const string CurrentPurpose = "WebAuthnNexusAuth.PasskeyEnrollment.v3";
+    private static readonly string EmptyTotpFactorState = TotpFactorState.Capture(Array.Empty<Guid>());
 
     [Fact]
     public void Enrollment_state_round_trips_with_full_security_snapshot()
@@ -39,7 +40,8 @@ public sealed class WebAuthnEnrollmentSecurityTests
             userId,
             epoch,
             now.AddMinutes(5),
-            "/account/passkeys");
+            "/account/passkeys",
+            EmptyTotpFactorState);
 
         var token = protector.Protect(state, TimeSpan.FromMinutes(6));
 
@@ -55,7 +57,12 @@ public sealed class WebAuthnEnrollmentSecurityTests
         var userId = Guid.NewGuid();
         var epoch = DateTimeOffset.UtcNow;
         var deadline = epoch.AddMinutes(5);
-        var state = new WebAuthnEnrollmentState(userId, epoch, deadline, null);
+        var state = new WebAuthnEnrollmentState(
+            userId,
+            epoch,
+            deadline,
+            null,
+            EmptyTotpFactorState);
 
         Assert.True(state.IsValidFor(userId, epoch, deadline.AddTicks(-1)));
         Assert.False(state.IsValidFor(userId, epoch, deadline));
@@ -69,7 +76,12 @@ public sealed class WebAuthnEnrollmentSecurityTests
         var now = new DateTimeOffset(2030, 1, 2, 12, 34, 56, TimeSpan.Zero);
         var epoch = now.AddTicks(100);
         var advanced = epoch.AddTicks(10);
-        var state = new WebAuthnEnrollmentState(userId, epoch, now.AddMinutes(5), null);
+        var state = new WebAuthnEnrollmentState(
+            userId,
+            epoch,
+            now.AddMinutes(5),
+            null,
+            EmptyTotpFactorState);
 
         Assert.Equal(epoch.ToUnixTimeSeconds(), advanced.ToUnixTimeSeconds());
         Assert.False(state.IsValidFor(userId, advanced, now));
@@ -94,6 +106,7 @@ public sealed class WebAuthnEnrollmentSecurityTests
             JsonSerializer.Serialize(new
             {
                 UserId = userId,
+                TokenInvalidBefore = (DateTimeOffset?)null,
                 ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5),
                 ReturnUrl = "/account/passkeys",
             }),
@@ -102,7 +115,48 @@ public sealed class WebAuthnEnrollmentSecurityTests
     }
 
     [Fact]
-    public async Task Passkeys_add_captures_the_password_epoch_before_totp_and_sets_a_five_minute_deadline()
+    public async Task Passkeys_add_captures_the_current_security_state_and_sets_a_five_minute_deadline()
+    {
+        var protector = new WebAuthnEnrollmentStateProtector(new EphemeralDataProtectionProvider());
+        var user = User.Create("alice", "test-password", "Alice");
+        var users = new UserStub
+        {
+            FindResult = user,
+            VerifiedResult = user,
+        };
+        var totp = new TotpStub
+        {
+            Enabled = true,
+            Valid = true,
+        };
+        var page = new PasskeysModel(
+            CreatePasskeyManagementService(),
+            users.Service,
+            totp.Service,
+            protector,
+            Options.Create(new WebAuthnOptions { Enabled = true }),
+            Options.Create(new LoginFlowOptions()))
+        {
+            CurrentPassword = "correct",
+            TotpCode = "123456",
+        };
+        ConfigurePage(page, user.Id);
+        var startedAt = DateTimeOffset.UtcNow;
+
+        var result = await page.OnPostAddAsync(CancellationToken.None);
+
+        var redirect = Assert.IsType<RedirectToPageResult>(result);
+        var token = Assert.IsType<string>(redirect.RouteValues!["token"]);
+        Assert.True(protector.TryUnprotect(token, out var enrollment));
+        Assert.NotNull(enrollment);
+        Assert.Null(enrollment.TokenInvalidBefore);
+        Assert.Equal("/account/passkeys", enrollment.ReturnUrl);
+        Assert.Equal(TotpFactorState.Capture([totp.CredentialId]), enrollment.TotpFactorState);
+        Assert.InRange(enrollment.ExpiresAt, startedAt.AddMinutes(5), DateTimeOffset.UtcNow.AddMinutes(5));
+    }
+
+    [Fact]
+    public async Task Passkeys_add_rejects_a_security_epoch_change_during_verification()
     {
         var protector = new WebAuthnEnrollmentStateProtector(new EphemeralDataProtectionProvider());
         var user = User.Create("alice", "test-password", "Alice");
@@ -129,18 +183,11 @@ public sealed class WebAuthnEnrollmentSecurityTests
             TotpCode = "123456",
         };
         ConfigurePage(page, user.Id);
-        var startedAt = DateTimeOffset.UtcNow;
 
         var result = await page.OnPostAddAsync(CancellationToken.None);
 
-        var redirect = Assert.IsType<RedirectToPageResult>(result);
-        var token = Assert.IsType<string>(redirect.RouteValues!["token"]);
-        Assert.True(protector.TryUnprotect(token, out var enrollment));
-        Assert.NotNull(enrollment);
-        Assert.Null(enrollment.TokenInvalidBefore);
-        Assert.NotNull(user.TokenInvalidBefore);
-        Assert.Equal("/account/passkeys", enrollment.ReturnUrl);
-        Assert.InRange(enrollment.ExpiresAt, startedAt.AddMinutes(5), DateTimeOffset.UtcNow.AddMinutes(5));
+        Assert.IsType<PageResult>(result);
+        Assert.Contains("安全状态已变化", page.ErrorMessage);
     }
 
     [Fact]
@@ -166,8 +213,12 @@ public sealed class WebAuthnEnrollmentSecurityTests
                 : throw new NotSupportedException(method.Name));
         var slider = RecordingProxy.Create<ISliderCaptchaChallengeProtector>((method, _) =>
             throw new NotSupportedException(method.Name));
-        var totp = RecordingProxy.Create<ITotpService>((method, _) =>
-            throw new NotSupportedException(method.Name));
+        var totp = RecordingProxy.Create<ITotpService>((method, _) => method.Name switch
+        {
+            nameof(ITotpService.GetCredentialsAsync) =>
+                (IReadOnlyList<TotpCredentialSummary>)[],
+            _ => throw new NotSupportedException(method.Name),
+        });
         var flowProtector = RecordingProxy.Create<ILoginFlowStateProtector>((method, _) =>
             throw new NotSupportedException(method.Name));
         var page = new RegisterModel(
@@ -202,6 +253,8 @@ public sealed class WebAuthnEnrollmentSecurityTests
         Assert.Equal(user.Id, enrollment.UserId);
         Assert.Equal(user.TokenInvalidBefore, enrollment.TokenInvalidBefore);
         Assert.Equal("/account/passkeys", enrollment.ReturnUrl);
+        Assert.Equal(EmptyTotpFactorState, enrollment.TotpFactorState);
+        Assert.Null(users.RegisterEmail);
         Assert.InRange(enrollment.ExpiresAt, startedAt.AddMinutes(15), DateTimeOffset.UtcNow.AddMinutes(15));
     }
 
@@ -214,7 +267,8 @@ public sealed class WebAuthnEnrollmentSecurityTests
             user.Id,
             user.TokenInvalidBefore,
             DateTimeOffset.UtcNow.AddMinutes(5),
-            "/account/passkeys");
+            "/account/passkeys",
+            EmptyTotpFactorState);
         var token = protector.Protect(state, TimeSpan.FromMinutes(5));
         user.InvalidateTokens(DateTimeOffset.UtcNow);
         var page = CreateEnrollmentPage(
@@ -238,7 +292,8 @@ public sealed class WebAuthnEnrollmentSecurityTests
             user.Id,
             user.TokenInvalidBefore,
             DateTimeOffset.UtcNow.AddMinutes(5),
-            null);
+            null,
+            EmptyTotpFactorState);
         var token = protector.Protect(state, TimeSpan.FromMinutes(5));
         user.InvalidateTokens(DateTimeOffset.UtcNow);
         var webAuthn = new WebAuthnStub();
@@ -257,12 +312,86 @@ public sealed class WebAuthnEnrollmentSecurityTests
     }
 
     [Fact]
+    public async Task Options_rejects_when_totp_is_enabled_after_authorization()
+    {
+        var protector = new WebAuthnEnrollmentStateProtector(new EphemeralDataProtectionProvider());
+        var user = User.Create("alice", "test-password", "Alice");
+        var state = new WebAuthnEnrollmentState(
+            user.Id,
+            user.TokenInvalidBefore,
+            DateTimeOffset.UtcNow.AddMinutes(5),
+            null,
+            EmptyTotpFactorState);
+        var token = protector.Protect(state, TimeSpan.FromMinutes(5));
+        var webAuthn = new WebAuthnStub();
+        var page = CreateEnrollmentPage(
+            protector,
+            new UserStub { FindResult = user }.Service,
+            webAuthn,
+            principalUserId: user.Id,
+            totp: new TotpStub { Enabled = true });
+
+        var result = await page.OnPostOptionsAsync(
+            new PasskeyRegistrationOptionsRequest(token),
+            CancellationToken.None);
+
+        AssertInvalidEnrollment(result);
+        Assert.Equal(0, webAuthn.CreateChallengeCalls);
+    }
+
+    [Fact]
+    public async Task Options_allows_another_passkey_when_totp_factor_state_is_unchanged()
+    {
+        var protector = new WebAuthnEnrollmentStateProtector(new EphemeralDataProtectionProvider());
+        var user = User.Create("alice", "test-password", "Alice");
+        var state = new WebAuthnEnrollmentState(
+            user.Id,
+            user.TokenInvalidBefore,
+            DateTimeOffset.UtcNow.AddMinutes(5),
+            null,
+            EmptyTotpFactorState);
+        var token = protector.Protect(state, TimeSpan.FromMinutes(5));
+        var webAuthn = new WebAuthnStub
+        {
+            EnabledCredentials =
+            [
+                WebAuthnCredential.Create(
+                    user.Id,
+                    [9, 8, 7],
+                    [6, 5, 4],
+                    0,
+                    Guid.NewGuid(),
+                    null,
+                    isBackupEligible: false,
+                    isBackedUp: false),
+            ],
+        };
+        var page = CreateEnrollmentPage(
+            protector,
+            new UserStub { FindResult = user }.Service,
+            webAuthn,
+            principalUserId: user.Id);
+
+        var result = await page.OnPostOptionsAsync(
+            new PasskeyRegistrationOptionsRequest(token),
+            CancellationToken.None);
+
+        Assert.IsType<JsonResult>(result);
+        Assert.Equal(1, webAuthn.CreateChallengeCalls);
+    }
+
+    [Fact]
     public async Task Options_caps_challenge_expiry_at_the_enrollment_deadline()
     {
         var protector = new WebAuthnEnrollmentStateProtector(new EphemeralDataProtectionProvider());
         var user = User.Create("alice", "test-password", "Alice");
         var deadline = DateTimeOffset.UtcNow.AddSeconds(30);
-        var state = new WebAuthnEnrollmentState(user.Id, user.TokenInvalidBefore, deadline, null);
+        var state = new WebAuthnEnrollmentState(
+            user.Id,
+            user.TokenInvalidBefore,
+            deadline,
+            null,
+            EmptyTotpFactorState);
         var token = protector.Protect(state, TimeSpan.FromMinutes(5));
         var webAuthn = new WebAuthnStub();
         var page = CreateEnrollmentPage(
@@ -306,7 +435,12 @@ public sealed class WebAuthnEnrollmentSecurityTests
         var user = User.Create("alice", "test-password", "Alice");
         var protector = new WebAuthnEnrollmentStateProtector(new EphemeralDataProtectionProvider());
         var now = DateTimeOffset.UtcNow;
-        var state = new WebAuthnEnrollmentState(user.Id, user.TokenInvalidBefore, now.AddMinutes(5), null);
+        var state = new WebAuthnEnrollmentState(
+            user.Id,
+            user.TokenInvalidBefore,
+            now.AddMinutes(5),
+            null,
+            EmptyTotpFactorState);
         var token = protector.Protect(state, TimeSpan.FromMinutes(5));
         var challenge = WebAuthnChallenge.Create(
             "flow-token",
@@ -324,6 +458,48 @@ public sealed class WebAuthnEnrollmentSecurityTests
             new UserStub { FindResult = user }.Service,
             webAuthn,
             principalUserId: user.Id);
+
+        var result = await page.OnPostVerifyAsync(
+            new PasskeyRegistrationVerificationRequest(
+                token,
+                "flow-token",
+                Credential: null!,
+                DisplayName: "Laptop"),
+            CancellationToken.None);
+
+        AssertInvalidEnrollment(result);
+        Assert.Equal(0, webAuthn.ConsumeChallengeCalls);
+    }
+
+    [Fact]
+    public async Task Verify_rejects_when_totp_is_enabled_after_the_challenge_was_created()
+    {
+        var user = User.Create("alice", "test-password", "Alice");
+        var protector = new WebAuthnEnrollmentStateProtector(new EphemeralDataProtectionProvider());
+        var now = DateTimeOffset.UtcNow;
+        var state = new WebAuthnEnrollmentState(
+            user.Id,
+            user.TokenInvalidBefore,
+            now.AddMinutes(5),
+            null,
+            EmptyTotpFactorState);
+        var token = protector.Protect(state, TimeSpan.FromMinutes(5));
+        var challenge = WebAuthnChallenge.Create(
+            "flow-token",
+            WebAuthnChallenge.RegistrationPurpose,
+            user.Id,
+            CreateCredentialOptions().ToJson(),
+            null,
+            false,
+            now.AddMinutes(2),
+            now);
+        var webAuthn = new WebAuthnStub { RegistrationChallenge = challenge };
+        var page = CreateEnrollmentPage(
+            protector,
+            new UserStub { FindResult = user }.Service,
+            webAuthn,
+            principalUserId: user.Id,
+            totp: new TotpStub { Enabled = true });
 
         var result = await page.OnPostVerifyAsync(
             new PasskeyRegistrationVerificationRequest(
@@ -365,7 +541,8 @@ public sealed class WebAuthnEnrollmentSecurityTests
             user.Id,
             user.TokenInvalidBefore,
             DateTimeOffset.UtcNow.AddMinutes(5),
-            null);
+            null,
+            EmptyTotpFactorState);
         var token = protector.Protect(state, TimeSpan.FromMinutes(5));
         var webAuthn = new WebAuthnStub();
         var page = CreateEnrollmentPage(
@@ -495,7 +672,8 @@ public sealed class WebAuthnEnrollmentSecurityTests
             user.Id,
             user.TokenInvalidBefore,
             enrollmentDeadline,
-            null);
+            null,
+            EmptyTotpFactorState);
         var token = protector.Protect(state, TimeSpan.FromMinutes(6));
         var challengeDeadline = challengeExpiresAt ?? now.AddMinutes(2);
         var challenge = includeChallenge
@@ -524,7 +702,8 @@ public sealed class WebAuthnEnrollmentSecurityTests
         IUserService users,
         WebAuthnStub webAuthn,
         Guid principalUserId,
-        FidoStub? fido = null)
+        FidoStub? fido = null,
+        TotpStub? totp = null)
     {
         var page = new PasskeyEnrollmentModel(
             protector,
@@ -535,7 +714,8 @@ public sealed class WebAuthnEnrollmentSecurityTests
             {
                 Enabled = true,
                 ChallengeLifetimeSeconds = 300,
-            }));
+            }),
+            (totp ?? new TotpStub()).Service);
         ConfigurePage(page, principalUserId);
         return page;
     }
@@ -611,6 +791,7 @@ public sealed class WebAuthnEnrollmentSecurityTests
         public Guid RegisterUserId { get; init; } = Guid.NewGuid();
         public User? FindResult { get; init; }
         public User? VerifiedResult { get; init; }
+        public string? RegisterEmail { get; private set; }
 
         public IUserService Service { get; }
 
@@ -618,12 +799,18 @@ public sealed class WebAuthnEnrollmentSecurityTests
         {
             Service = RecordingProxy.Create<IUserService>((method, args) => method.Name switch
             {
-                nameof(IUserService.RegisterAsync) => RegisterUserId,
+                nameof(IUserService.RegisterAsync) => Register(args!),
                 nameof(IUserService.FindByIdAsync) => FindResult,
                 nameof(IUserService.ValidateCredentialsAsync) => VerifiedResult ?? FindResult,
                 nameof(IUserService.ChangePasswordAsync) => null,
                 _ => throw new NotSupportedException(method.Name),
             });
+        }
+
+        private Guid Register(object[] args)
+        {
+            RegisterEmail = (string?)args[3];
+            return RegisterUserId;
         }
     }
 
@@ -632,6 +819,7 @@ public sealed class WebAuthnEnrollmentSecurityTests
         public bool Enabled { get; init; }
         public bool Valid { get; init; }
         public Action? OnValidate { get; init; }
+        public Guid CredentialId { get; init; } = Guid.NewGuid();
 
         public ITotpService Service { get; }
 
@@ -641,6 +829,7 @@ public sealed class WebAuthnEnrollmentSecurityTests
             {
                 nameof(ITotpService.IsEnabledAsync) => Enabled,
                 nameof(ITotpService.ValidateAsync) => Validate(),
+                nameof(ITotpService.GetCredentialsAsync) => Credentials(),
                 _ => throw new NotSupportedException(method.Name),
             });
         }
@@ -650,11 +839,17 @@ public sealed class WebAuthnEnrollmentSecurityTests
             OnValidate?.Invoke();
             return Valid;
         }
+
+        private IReadOnlyList<TotpCredentialSummary> Credentials() =>
+            Enabled
+                ? [new TotpCredentialSummary(CredentialId, "Authenticator", true, DateTimeOffset.UtcNow)]
+                : [];
     }
 
     private sealed class WebAuthnStub
     {
         public WebAuthnChallenge? RegistrationChallenge { get; init; }
+        public IReadOnlyList<WebAuthnCredential> EnabledCredentials { get; init; } = [];
         public bool RegistrationSucceeds { get; set; } = true;
         public int CreateChallengeCalls { get; private set; }
         public int ConsumeChallengeCalls { get; private set; }
@@ -670,7 +865,7 @@ public sealed class WebAuthnEnrollmentSecurityTests
             Service = RecordingProxy.Create<IWebAuthnService>((method, args) => method.Name switch
             {
                 nameof(IWebAuthnService.GetEnabledCredentialsAsync) =>
-                    (IReadOnlyList<WebAuthnCredential>)[],
+                    EnabledCredentials,
                 nameof(IWebAuthnService.CreateRegistrationChallengeAsync) => CreateChallenge(args!),
                 nameof(IWebAuthnService.ConsumeRegistrationChallengeAsync) => ConsumeChallenge(),
                 nameof(IWebAuthnService.FindCredentialAsync) => null,

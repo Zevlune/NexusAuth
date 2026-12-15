@@ -57,6 +57,12 @@ public class NexusAuthCookieAuthenticationEvents(
                 if (!await IsActiveAsync(context, accessToken))
                     await RejectAndSignOutAsync(context);
             }
+            catch (Exception ex) when (IsTransient(ex))
+            {
+                // Deny this request without deleting a still-valid browser ticket.
+                context.RejectPrincipal();
+                context.ShouldRenew = false;
+            }
             catch
             {
                 await RejectAndSignOutAsync(context);
@@ -107,6 +113,9 @@ public class NexusAuthCookieAuthenticationEvents(
             await RejectAndSignOutAsync(context);
         }
     }
+
+    private static bool IsTransient(Exception ex) => ex is HttpRequestException or OperationCanceledException
+        || ex is NexusAuthProtocolException protocol && ((int)protocol.StatusCode >= 500 || (int)protocol.StatusCode is 408 or 429);
 
     private async Task<bool> IsActiveAsync(CookieValidatePrincipalContext context, string accessToken)
     {

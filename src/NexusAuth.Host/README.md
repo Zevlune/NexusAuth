@@ -1,5 +1,12 @@
 # NexusAuth.Host 使用手册
 
+## 会话和授权策略
+
+- SSO Cookie 与服务器会话使用同一个固定截止时间。RP 发起的退出只结束当前浏览器的 `sid`，应用应主动撤销自身令牌。账号中心的全局退出仍撤销该账号的所有令牌与会话。
+- “应用授权”同时展示已记住的授权和可撤销的有效刷新授权。未勾选“记住”不会产生自动同意，撤销按用户和客户端生效。
+- 每个账号最多保留 32 个未过期且待处理或已批准未消费的同意请求，超额返回 `temporarily_unavailable`。授权端点按来源每分钟限 120 次，IPv6 按 /64 分组。
+- 设备授权以批准时间为准。升级前尚未记录批准时间的授权在用户有安全重置记录时需要重新批准。
+
 本文依据当前 Host 的 `appsettings.json`、`appsettings.Development.json` 和实际配置读取、校验代码整理。Host 提供 OAuth 2.1 / OpenID Connect、登录页、账号安全中心、SCIM 用户供给及只读 Open API，可以独立运行。
 
 ## 1. 先确认哪些配置必须填写
@@ -49,14 +56,14 @@ Host 的业务配置按以下顺序合并，后者覆盖前者的同名键：
 | 项目 | 源码基础配置 | Development 覆盖 | 根 Compose 的 `sso` |
 | --- | --- | --- | --- |
 | 数据库地址 | `localhost:5432` | `127.0.0.1:33210` | `db:5432` |
-| Issuer | `http://localhost:5100` | 沿用基础配置 | `http://localhost:5100` |
-| 签名模式 | `Certificate` | `Certificate`，配置开发签名密码 | `Certificate`，配置 Compose 开发签名密码 |
-| 自注册 | 关闭 | 关闭 | 开启 |
-| Passkey | 关闭 | 关闭 | 开启 |
-| WebAuthn Origins | `http://localhost:5200` | 沿用基础配置 | `http://localhost:5100` |
+| Issuer | `http://localhost:5100` | 沿用基础配置 | `https://sso.example.com` |
+| 签名模式 | `Certificate` | `Certificate`，配置开发签名密码 | `Certificate`，需预置签名文件 |
+| 自注册 | 关闭 | 关闭 | 关闭 |
+| Passkey | 关闭 | 关闭 | 关闭 |
+| WebAuthn Origins | `http://localhost:5200` | 沿用基础配置 | `https://sso.example.com` |
 | SMTP | 关闭 | 关闭 | 关闭 |
 | SCIM | 开启 | 开启 | 开启 |
-| Swagger | 未显式配置 | 默认开启 | 默认 Development，开启 |
+| Swagger | 未显式配置 | 默认开启 | 默认 Production，关闭 |
 | 初始管理员 | 不创建 | 不创建 | 不创建 |
 
 源码 launch profile 只设置 Development 环境和 `http://localhost:5100` 监听地址，不额外开启自注册或 Passkey。**源码运行时如启用 Passkey，必须把当前 `5200` 的 Origin 改为实际访问的 `5100` 或其他地址。**
@@ -199,7 +206,7 @@ Host 认证数据清理会按 `DataRetention:SweepIntervalMinutes`（默认 5 �
 | `Jwt:SigningPassword` | 基础 JSON 未设置 | PFX/P12 密码；Development 文件另有开发覆盖值 |
 | `Jwt:AccessTokenLifetimeMinutes` | `60` | access token 和 ID token 有效期，单位分钟 |
 | `Jwt:DeviceCodeLifetimeMinutes` | `15` | 设备授权码有效期，单位分钟 |
-| `Jwt:RefreshTokenLifetimeMinutes` | `43200` | refresh token 有效期，单位分钟，即 30 天 |
+| `Jwt:RefreshTokenLifetimeMinutes` | `43200` | 刷新令牌族的绝对有效期（分钟），默认 30 天。轮换不会延长当前到期时间，存量令牌以现有到期时间为上限 |
 
 这些生命周期应填写正数；当前 `JwtOptions` 没有统一的范围启动校验。
 
@@ -339,7 +346,7 @@ Host 不提供客户端、API 资源或 SCIM/Open API 凭证管理端点。业�
 - `KnownProxies` 是 IP 字符串；`KnownNetworks` 是 CIDR 字符串。多项用逗号或分号分隔，**不是 JSON 数组**。
 - 启用后必须至少有一个可信代理或网段；`ForwardLimit` 范围为 `1–10`，默认 `1`。
 - 代理应覆盖外部提交的转发头，并发送正确的 `X-Forwarded-For`、`X-Forwarded-Proto`；审计和限流使用处理后的客户端 IP。
-- `Security:CookieSecurePolicy` 默认 `SameAsRequest`，只接受 `SameAsRequest` / `Always`；生产 HTTPS 设置 `Always`，本地 HTTP 保留默认值。
+- 基础配置使用 `Security:CookieSecurePolicy=Always`，本地 HTTP 开发配置显式选择 `SameAsRequest`。
 - `AllowedHosts` 基础默认 `*`；生产可配置实际域名，多项用分号分隔。
 
 ### 6.2 持久化目录
@@ -347,7 +354,7 @@ Host 不提供客户端、API 资源或 SCIM/Open API 凭证管理端点。业�
 | 内容 | 默认或容器路径 | 用途 |
 | --- | --- | --- |
 | JWT 开发签名材料 | `App_Data`；容器 `/app/App_Data` | 保持重启前后 JWT 验签一致；生产也可单独挂载证书文件 |
-| Data Protection key ring | 默认容器用户下 `/root/.aspnet/DataProtection-Keys` | 保护登录 Cookie、TOTP secret 和流程状态；必须保留和备份 |
+| Data Protection key ring | 默认容器用户下 `/home/app/.aspnet/DataProtection-Keys` | 保护登录 Cookie、TOTP secret 和流程状态；必须保留和备份 |
 | 日志 | `logs/nexusauth-sso-.log`；容器 `/app/logs` | 排错和日志留存 |
 
 根 Compose 已持久化上述目录。Host 没有提供自定义 Data Protection 路径的 appsettings 配置节；更换容器用户时需要核对实际默认 key ring 位置。丢失旧 key ring 会导致 Cookie 失效和已有 TOTP secret 无法解密。
@@ -501,7 +508,7 @@ Host 不提供客户端、API 资源或 SCIM/Open API 凭证管理端点。业�
 | `UserWhitelist` / `UserBlacklist` | `[]` | 按用户名或用户 ID（GUID 字符串）匹配 |
 | `LoginFailureLimit` | `5` | 失败次数阈值 |
 | `LoginLockoutMinutes` | `5` | 账号锁定时长，单位分钟 |
-| `CookieSecurePolicy` | `SameAsRequest` | Cookie Secure 策略，见第 6 节 |
+| `CookieSecurePolicy` | `Always` | Cookie Secure 策略，见第 6 节 |
 
 名单为字符串数组，匹配忽略大小写，黑名单优先。白名单非空后，只允许名单内对象。锁定数值没有独立启动范围校验，部署时保持正数。
 

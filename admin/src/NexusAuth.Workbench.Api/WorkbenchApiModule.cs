@@ -6,7 +6,9 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using NexusAuth.Application.Services.Email;
 using NexusAuth.Application.Services.Tokens;
+using NexusAuth.Extension;
 using NexusAuth.Persistence;
+using NexusAuth.Workbench.Api.Audit;
 using NexusAuth.Workbench.Api.Authentication;
 using NexusAuth.Workbench.Api.Authorization;
 using NexusAuth.Workbench.Api.Bootstrap;
@@ -27,6 +29,9 @@ public class WorkbenchApiModule : LuckAppModule
 
         services.AddNexusAuthEmail(configuration);
         ConfigureSecurity(services, configuration);
+        services.TryAddScoped<
+            IWorkbenchAdministrativeAuditSink,
+            WorkbenchLogAdministrativeAuditSink>();
         services.TryAddScoped<IAccessTokenGrantStateValidator, AccessTokenGrantStateValidator>();
         services.AddWorkbenchAuthentication(configuration);
         services.AddWorkbenchAuthorization();
@@ -61,7 +66,9 @@ public class WorkbenchApiModule : LuckAppModule
     {
         var app = context.GetApplicationBuilder();
         app.UseAuthentication();
+        app.UseMiddleware<WorkbenchAdministrativeAuditMiddleware>();
         app.UseAuthorization();
+        app.UseNexusAuthBrowserWriteProtection();
 
         base.ApplicationInitialization(context);
     }

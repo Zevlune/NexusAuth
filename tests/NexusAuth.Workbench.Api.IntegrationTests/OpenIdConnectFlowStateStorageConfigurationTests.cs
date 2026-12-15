@@ -42,6 +42,7 @@ public sealed class OpenIdConnectFlowStateStorageConfigurationTests
     [Theory]
     [InlineData("Auth:FlowState:Provider", "inmemory")]
     [InlineData("Auth:FlowState:Capacity", "0")]
+    [InlineData("Auth:FlowState:PerSourceCapacity", "0")]
     [InlineData("Auth:FlowState:Lifetime", "02:00:00")]
     public async Task Invalid_flow_options_fail_at_startup(string key, string value)
     {

@@ -61,6 +61,30 @@ public sealed class BffAuthenticationTests
         }
     }
 
+    public static IEnumerable<object[]> RejectedLogoutSourceCases
+    {
+        get
+        {
+            foreach (var variant in Enum.GetValues<BffVariant>())
+            {
+                foreach (var source in Enum.GetValues<LogoutSource>())
+                    yield return new object[] { variant, source };
+            }
+        }
+    }
+
+    public static IEnumerable<object[]> PendingFlowCapacityCases
+    {
+        get
+        {
+            foreach (var variant in Enum.GetValues<BffVariant>())
+            {
+                foreach (var capacity in new[] { 4, 8, 16 })
+                    yield return new object[] { variant, capacity };
+            }
+        }
+    }
+
     [Theory]
     [MemberData(nameof(VariantCases))]
     public async Task Valid_login_and_auto_refresh_preserve_the_identity(BffVariant variant)
@@ -145,6 +169,180 @@ public sealed class BffAuthenticationTests
             FrontendBaseUrl(variant) + "/auth/callback",
             replacementCallback.Headers.Location!.AbsoluteUri);
         Assert.Equal(2, provider.AuthorizationCodeRequests);
+        Assert.Empty(provider.ClientAuthenticationFailures);
+        Assert.Empty(provider.UnexpectedRequests);
+    }
+
+    [Theory]
+    [MemberData(nameof(PendingFlowCapacityCases))]
+    public async Task Pending_login_flows_obey_small_capacity_and_expire_for_multiple_clients(
+        BffVariant variant,
+        int capacity)
+    {
+        var lifetime = TimeSpan.FromMinutes(10);
+        var clock = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        using var application = CreateApplication(
+            variant,
+            flowStateCapacity: capacity,
+            flowStateLifetime: lifetime,
+            timeProvider: clock);
+        var provider = application.Provider;
+        using var firstClient = application.CreateClient();
+        using var secondClient = application.CreateClient();
+
+        for (var index = 0; index < capacity; index++)
+        {
+            var client = index % 2 == 0 ? firstClient : secondClient;
+            await StartLoginAsync(client, provider, variant);
+        }
+
+        using var rejectedResponse = await secondClient.GetAsync("/api/auth/login");
+        Assert.Equal(HttpStatusCode.TooManyRequests, rejectedResponse.StatusCode);
+        Assert.False(rejectedResponse.Headers.Contains("Set-Cookie"));
+
+        clock.Advance(lifetime + TimeSpan.FromSeconds(1));
+
+        var replacementLogin = await StartLoginAsync(secondClient, provider, variant);
+        using var replacementCallback = await CompleteCallbackAsync(secondClient, replacementLogin);
+        Assert.Equal(HttpStatusCode.Redirect, replacementCallback.StatusCode);
+        Assert.Equal(
+            FrontendBaseUrl(variant) + "/auth/callback",
+            replacementCallback.Headers.Location!.AbsoluteUri);
+        Assert.Equal(1, provider.AuthorizationCodeRequests);
+        Assert.Empty(provider.ClientAuthenticationFailures);
+        Assert.Empty(provider.UnexpectedRequests);
+    }
+
+    [Theory]
+    [MemberData(nameof(VariantCases))]
+    public async Task Logout_with_trusted_origin_clears_the_local_session(BffVariant variant)
+    {
+        using var application = CreateApplication(variant);
+        var provider = application.Provider;
+        provider.InitialExpiresIn = 3600;
+        using var client = application.CreateClient();
+
+        var login = await StartLoginAsync(client, provider, variant);
+        using var callback = await CompleteCallbackAsync(client, login);
+        Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
+
+        using var logout = await LogoutAsync(
+            client,
+            origin: FrontendBaseUrl(variant));
+
+        Assert.Equal(HttpStatusCode.OK, logout.StatusCode);
+        AssertSessionCookieDeleted(logout, variant);
+        Assert.Equal(2, provider.RevocationRequests);
+
+        using var logoutBody = JsonDocument.Parse(await logout.Content.ReadAsStringAsync());
+        var logoutUrl = logoutBody.RootElement.GetProperty("logoutUrl").GetString();
+        Assert.Contains(OidcTestProvider.Authority + "/connect/endsession", logoutUrl);
+
+        using var me = await client.GetAsync("/api/auth/me");
+        Assert.Equal(HttpStatusCode.Unauthorized, me.StatusCode);
+        Assert.Empty(provider.ClientAuthenticationFailures);
+        Assert.Empty(provider.UnexpectedRequests);
+    }
+
+    [Theory]
+    [MemberData(nameof(RejectedLogoutSourceCases))]
+    public async Task Logout_without_a_trusted_source_preserves_the_local_session(
+        BffVariant variant,
+        LogoutSource source)
+    {
+        using var application = CreateApplication(variant);
+        var provider = application.Provider;
+        provider.InitialExpiresIn = 3600;
+        using var client = application.CreateClient();
+
+        var login = await StartLoginAsync(client, provider, variant);
+        using var callback = await CompleteCallbackAsync(client, login);
+        Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
+
+        var headerValue = source switch
+        {
+            LogoutSource.UntrustedOrigin => "https://untrusted.example",
+            LogoutSource.NullOrigin => "null",
+            LogoutSource.OriginWithPath => FrontendBaseUrl(variant) + "/unexpected",
+            LogoutSource.UntrustedReferer => "https://untrusted.example/account",
+            LogoutSource.Missing => null,
+            _ => throw new ArgumentOutOfRangeException(nameof(source), source, null),
+        };
+        using var logout = source switch
+        {
+            LogoutSource.UntrustedReferer =>
+                await LogoutAsync(client, referer: headerValue),
+            LogoutSource.Missing =>
+                await LogoutAsync(client),
+            _ =>
+                await LogoutAsync(client, origin: headerValue),
+        };
+
+        Assert.Equal(HttpStatusCode.Forbidden, logout.StatusCode);
+        AssertSessionCookieNotDeleted(logout, variant);
+        Assert.Equal(0, provider.RevocationRequests);
+
+        using var body = JsonDocument.Parse(await logout.Content.ReadAsStringAsync());
+        Assert.Equal(
+            "untrusted_logout_origin",
+            body.RootElement.GetProperty("error").GetString());
+
+        using var me = await client.GetAsync("/api/auth/me");
+        Assert.Equal(HttpStatusCode.OK, me.StatusCode);
+        Assert.Empty(provider.ClientAuthenticationFailures);
+        Assert.Empty(provider.UnexpectedRequests);
+    }
+
+    [Theory]
+    [MemberData(nameof(VariantCases))]
+    public async Task Logout_accepts_a_trusted_referer_when_origin_is_absent(BffVariant variant)
+    {
+        using var application = CreateApplication(variant);
+        var provider = application.Provider;
+        provider.InitialExpiresIn = 3600;
+        using var client = application.CreateClient();
+
+        var login = await StartLoginAsync(client, provider, variant);
+        using var callback = await CompleteCallbackAsync(client, login);
+        Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
+
+        using var logout = await LogoutAsync(
+            client,
+            referer: FrontendBaseUrl(variant) + "/");
+
+        Assert.Equal(HttpStatusCode.OK, logout.StatusCode);
+        AssertSessionCookieDeleted(logout, variant);
+        Assert.Equal(2, provider.RevocationRequests);
+        Assert.Empty(provider.ClientAuthenticationFailures);
+        Assert.Empty(provider.UnexpectedRequests);
+    }
+
+    [Theory]
+    [MemberData(nameof(VariantCases))]
+    public async Task Logout_with_a_trusted_origin_still_clears_an_invalid_local_session(
+        BffVariant variant)
+    {
+        using var application = CreateApplication(variant);
+        var provider = application.Provider;
+        provider.InitialExpiresIn = 1;
+        using var client = application.CreateClient();
+
+        var login = await StartLoginAsync(client, provider, variant);
+        using var callback = await CompleteCallbackAsync(client, login);
+        Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
+
+        provider.RejectRefresh = true;
+        using var logout = await LogoutAsync(
+            client,
+            origin: FrontendBaseUrl(variant));
+
+        Assert.Equal(HttpStatusCode.OK, logout.StatusCode);
+        AssertSessionCookieDeleted(logout, variant);
+        Assert.Equal(0, provider.RevocationRequests);
+        Assert.Equal(1, provider.RefreshRequests);
+
+        using var me = await client.GetAsync("/api/auth/me");
+        Assert.Equal(HttpStatusCode.Unauthorized, me.StatusCode);
         Assert.Empty(provider.ClientAuthenticationFailures);
         Assert.Empty(provider.UnexpectedRequests);
     }
@@ -484,6 +682,58 @@ public sealed class BffAuthenticationTests
         return await client.SendAsync(request);
     }
 
+    private static async Task<HttpResponseMessage> LogoutAsync(
+        HttpClient client,
+        string? origin = null,
+        string? referer = null)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/logout");
+        if (origin is not null)
+            request.Headers.TryAddWithoutValidation("Origin", origin);
+        if (referer is not null)
+            request.Headers.TryAddWithoutValidation("Referer", referer);
+
+        return await client.SendAsync(request);
+    }
+
+    private static void AssertSessionCookieDeleted(
+        HttpResponseMessage response,
+        BffVariant variant)
+    {
+        var sessionCookie = Assert.Single(GetSessionSetCookies(response, variant));
+        Assert.True(IsDeletionCookie(sessionCookie));
+    }
+
+    private static void AssertSessionCookieNotDeleted(
+        HttpResponseMessage response,
+        BffVariant variant)
+    {
+        Assert.DoesNotContain(
+            GetSessionSetCookies(response, variant),
+            IsDeletionCookie);
+    }
+
+    private static SetCookieHeaderValue[] GetSessionSetCookies(
+        HttpResponseMessage response,
+        BffVariant variant)
+    {
+        if (!response.Headers.TryGetValues("Set-Cookie", out var values))
+            return [];
+
+        var sessionCookieName = SessionCookieName(variant);
+        return values
+            .Select(value => SetCookieHeaderValue.Parse(value))
+            .Where(cookie => string.Equals(
+                cookie.Name.ToString(),
+                sessionCookieName,
+                StringComparison.Ordinal))
+            .ToArray();
+    }
+
+    private static bool IsDeletionCookie(SetCookieHeaderValue cookie) =>
+        cookie.Expires is { } expires && expires <= DateTimeOffset.UtcNow
+        || cookie.MaxAge is { } maxAge && maxAge <= TimeSpan.Zero;
+
     private static string ReadRequiredStateCookie(
         HttpResponseMessage response,
         BffVariant variant)
@@ -540,4 +790,13 @@ public enum FlowSecretFailure
     BlankCodeVerifier,
     MissingNonce,
     BlankNonce,
+}
+
+public enum LogoutSource
+{
+    Missing,
+    UntrustedOrigin,
+    NullOrigin,
+    OriginWithPath,
+    UntrustedReferer,
 }

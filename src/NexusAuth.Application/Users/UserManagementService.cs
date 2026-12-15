@@ -57,10 +57,18 @@ public class UserManagementService(
         if (user.IsSystemAccount) throw new InvalidOperationException("System accounts cannot be modified.");
         await EnsureEmailUniqueAsync(request.Email, user.Id, ct);
         await EnsurePhoneUniqueAsync(request.PhoneNumber, user.Id, ct);
-        user.UpdateScimProfile(user.Username, request.Nickname, user.IsActive, user.ExternalId, request.Email, request.PhoneNumber,
+        var securityContactChanged = user.UpdateScimProfile(
+            user.Username, request.Nickname, user.IsActive, user.ExternalId, request.Email, request.PhoneNumber,
             request.GivenName, request.FamilyName, user.MiddleName, user.HonorificPrefix, user.HonorificSuffix, user.ProfileUrl,
             request.Title, request.UserType, request.PreferredLanguage, request.Locale, request.Timezone);
+        if (securityContactChanged)
+            user.InvalidateTokens(DateTimeOffset.UtcNow);
         await userRepository.UpdateAsync(user, ct);
+        if (securityContactChanged)
+        {
+            await refreshTokenRepository.RevokeAllForUserAsync(user.Id, ct);
+            await sessionService.RevokeAllForUserAsync(user.Id, ct);
+        }
         return Map(user);
     }
 
@@ -105,7 +113,6 @@ public class UserManagementService(
     public async Task RevokeTokensAsync(Guid id, CancellationToken ct = default)
     {
         var user = await FindManagedUserAsync(id, ct);
-        if (user.IsSystemAccount) throw new InvalidOperationException("System account tokens cannot be revoked.");
         user.InvalidateTokens(DateTimeOffset.UtcNow);
         await userRepository.UpdateAsync(user, ct);
         await refreshTokenRepository.RevokeAllForUserAsync(id, ct);

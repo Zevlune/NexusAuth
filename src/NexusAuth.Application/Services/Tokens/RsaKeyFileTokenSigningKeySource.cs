@@ -24,6 +24,7 @@ public sealed class RsaKeyFileTokenSigningKeySource : ITokenSigningKeySource
             CreateSigningKeyFile(keyFilePath);
         }
 
+        TokenSigningKeySourceUtilities.EnsureExistingSecretPermissions(keyFilePath);
         var persistedKey = ReadPersistedKey(keyFilePath);
         var keyId = string.IsNullOrWhiteSpace(options.KeyId) ? persistedKey.KeyId : options.KeyId;
         var rsa = ImportPrivateKey(persistedKey.PrivateKeyPkcs8, keyFilePath);
@@ -120,17 +121,14 @@ public sealed class RsaKeyFileTokenSigningKeySource : ITokenSigningKeySource
 
     private static void CreateSigningKeyFile(string keyFilePath)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(keyFilePath)
-            ?? throw new InvalidOperationException("Signing key directory is invalid."));
-
         using var rsa = RSA.Create(2048);
         var persistedKey = new PersistedSigningKey(
             Guid.NewGuid().ToString("N"),
             Convert.ToBase64String(rsa.ExportRSAPrivateKey()));
-        File.WriteAllText(keyFilePath, JsonSerializer.Serialize(
+        var contents = JsonSerializer.SerializeToUtf8Bytes(
             persistedKey,
-            new JsonSerializerOptions { WriteIndented = true }));
-        TokenSigningKeySourceUtilities.RestrictFilePermissions(keyFilePath);
+            new JsonSerializerOptions { WriteIndented = true });
+        TokenSigningKeySourceUtilities.WriteNewSecretFile(keyFilePath, contents);
     }
 
     private sealed record PersistedSigningKey(string KeyId, string PrivateKeyPkcs8);

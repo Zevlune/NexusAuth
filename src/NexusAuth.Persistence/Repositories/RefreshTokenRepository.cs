@@ -76,11 +76,26 @@ public class RefreshTokenRepository : EfCoreEntityRepository<RefreshToken, Guid>
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(clientId);
 
-        return await _dbContext.Set<RefreshToken>()
+        await using var transaction = _dbContext.Database.CurrentTransaction is null
+            ? await _dbContext.Database.BeginTransactionAsync(ct) : null;
+        await LockFamilyAsync(userId, clientId, ct);
+        var affected = await _dbContext.Set<RefreshToken>()
             .Where(r => r.UserId == userId && r.ClientId == clientId && !r.IsRevoked)
             .ExecuteUpdateAsync(
                 setters => setters.SetProperty(r => r.IsRevoked, true),
                 ct);
+        if (transaction is not null)
+            await transaction.CommitAsync(ct);
+        return affected;
+    }
+
+    // Acquire in a separate statement: at READ COMMITTED the subsequent UPDATE
+    // must see replacements committed while revocation was waiting for this lock.
+    private Task LockFamilyAsync(Guid userId, string clientId, CancellationToken ct)
+    {
+        var key = $"nexusauth:refresh:{userId:N}:{clientId}";
+        return _dbContext.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT pg_advisory_xact_lock(hashtextextended({key}, 0))", ct);
     }
 
     public Task<RefreshToken?> RotateAsync(
@@ -113,12 +128,14 @@ public class RefreshTokenRepository : EfCoreEntityRepository<RefreshToken, Guid>
 
         try
         {
+            await LockFamilyAsync(replacement.UserId, clientId, ct);
             // PostgreSQL locks the matching row for this conditional UPDATE.
             // Concurrent rotation therefore observes zero affected rows after
             // the first transaction commits.
             var affected = await _dbContext.Set<RefreshToken>()
                 .Where(r => r.TokenHash == tokenHash
                     && r.ClientId == clientId
+                    && r.UserId == replacement.UserId
                     && !r.IsRevoked
                     && r.ExpiresAt > now)
                 .ExecuteUpdateAsync(

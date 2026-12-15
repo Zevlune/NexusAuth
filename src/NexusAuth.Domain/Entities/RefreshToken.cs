@@ -42,13 +42,17 @@ public class RefreshToken : EntityWithIdentity<Guid>
         Guid userId,
         string scope,
         TimeSpan? lifetime = null,
-        string? claimsJson = null)
+        string? claimsJson = null,
+        DateTimeOffset? absoluteExpiry = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(clientId);
         ArgumentException.ThrowIfNullOrWhiteSpace(scope);
 
         var now = DateTimeOffset.UtcNow;
 
+        var expiresAt = now.Add(lifetime ?? TimeSpan.FromDays(30));
+        if (absoluteExpiry is { } deadline && deadline < expiresAt)
+            expiresAt = deadline;
         var rawToken = GenerateUrlSafeRandomString(64);
         var entity = new RefreshToken(Guid.NewGuid())
         {
@@ -58,7 +62,7 @@ public class RefreshToken : EntityWithIdentity<Guid>
             Scope = scope,
             ClaimsJson = claimsJson,
             IsRevoked = false,
-            ExpiresAt = now.Add(lifetime ?? TimeSpan.FromDays(30)),
+            ExpiresAt = expiresAt,
             CreatedAt = now,
         };
 

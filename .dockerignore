@@ -9,24 +9,39 @@
 **/.vite/
 **/.cache/
 **/.npm-cache/
-logs/
+**/logs/
 .env
 .env.*
+**/.env
+**/.env.*
+!**/.env.example
 **/smtp.qq.local.json
 **/App_Data/
 
 *.user
 *.suo
 *.swp
-*.log
+**/*.log
 deploy/direct/*.env
 deploy/direct/signing/
 
 # Local session data and machine-specific secrets must never enter build context.
-**/.claude/
-**/appsettings.Production.json
-**/appsettings.Local.json
-**/appsettings.*.local.json
+**/.claude
+**/.cr
+**/signing-key.json
+**/project.private.config.json
+
+# Keep only base, checked-in Development, and *.example appsettings templates.
+**/appsettings.*.json
+!**/appsettings.Development.json
+!**/appsettings.*.example.json
 **/*.private.appsettings.json
 **/*.local.appsettings.json
-**/deploy/direct/workbench.appsettings.json
+deploy/direct/workbench.appsettings.json
+
+deploy/direct/sso.appsettings.json
+**/*.pfx
+**/*.p12
+**/*.key
+**/.codex
+**/TestResults/

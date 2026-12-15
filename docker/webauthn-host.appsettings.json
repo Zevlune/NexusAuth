@@ -1,6 +1,27 @@
 {
   "ConnectionStrings": { "Default": "" },
-  "Jwt": { "Issuer": "http://localhost:5200", "SigningMode": "Certificate", "SigningPassword": "" },
-  "SelfRegistration": { "Enabled": true },
-  "WebAuthn": { "Enabled": true, "RelyingPartyId": "localhost", "RelyingPartyName": "WebAuthn NexusAuth", "Origins": ["http://localhost:5200"], "ChallengeLifetimeSeconds": 300 }
+  "Jwt": {
+    "Issuer": "https://sso.example.com",
+    "SigningMode": "Certificate",
+    "SigningPath": "/app/App_Data/nexusauth-signing.pfx",
+    "SigningPassword": ""
+  },
+  "Security": {
+    "CookieSecurePolicy": "Always"
+  },
+  "ClientIp": {
+    "ForwardedHeadersEnabled": true,
+    "KnownProxies": "",
+    "KnownNetworks": "172.30.57.0/28",
+    "ForwardLimit": 1
+  },
+  "SelfRegistration": { "Enabled": false },
+  "WebAuthn": {
+    "Enabled": false,
+    "RelyingPartyId": "sso.example.com",
+    "RelyingPartyName": "WebAuthn NexusAuth",
+    "Origins": ["https://sso.example.com"],
+    "ChallengeLifetimeSeconds": 300
+  },
+  "Swagger": { "Enabled": false }
 }

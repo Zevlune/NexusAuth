@@ -4,4 +4,5 @@ namespace NexusAuth.Extension;
 public sealed record FlowState(
     string BrowserBinding,
     string? CodeVerifier = null,
-    string? Nonce = null);
+    string? Nonce = null,
+    string? SourceKey = null);

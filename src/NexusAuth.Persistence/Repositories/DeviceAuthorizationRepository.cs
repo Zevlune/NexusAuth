@@ -83,6 +83,7 @@ public class DeviceAuthorizationRepository : EfCoreEntityRepository<DeviceAuthor
             .ExecuteUpdateAsync(
                 setters => setters
                     .SetProperty(d => d.UserId, userId)
+                    .SetProperty(d => d.AuthorizedAt, now)
                     .SetProperty(d => d.Status, DeviceAuthorizationStatus.Approved),
                 ct);
 

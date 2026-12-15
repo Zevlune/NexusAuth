@@ -37,7 +37,7 @@ public sealed class EndSessionTests
     }
 
     [Fact]
-    public async Task Post_revokes_all_user_sessions_and_tokens_and_signs_out_cookie()
+    public async Task Post_ends_only_the_current_browser_session_and_signs_out_cookie()
     {
         var userId = Guid.NewGuid();
         var sessionId = Guid.NewGuid();
@@ -54,10 +54,10 @@ public sealed class EndSessionTests
 
         var redirect = Assert.IsType<RedirectResult>(result);
         Assert.Equal("/", redirect.Url);
-        Assert.Equal(0, sessions.RevokeCount);
-        Assert.Equal(1, sessions.RevokeAllCount);
-        Assert.Equal(userId, sessions.LastRevokedUser);
-        Assert.Equal([userId], tokens.RevokedUsers);
+        Assert.Equal(1, sessions.RevokeCount);
+        Assert.Equal((sessionId, userId), sessions.LastRevocation);
+        Assert.Equal(0, sessions.RevokeAllCount);
+        Assert.Empty(tokens.RevokedUsers);
         Assert.Equal(AppWebModule.AuthenticationScheme, authentication.SignedOutScheme);
     }
 

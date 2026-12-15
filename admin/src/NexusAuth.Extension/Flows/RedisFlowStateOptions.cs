@@ -44,6 +44,8 @@ public sealed class RedisFlowStateOptions
 
     internal string ExpiriesKey => $"{{{KeyPrefix}}}:v2:expiries";
 
+    internal string SourceUsageKey => $"{{{KeyPrefix}}}:v2:sources";
+
     private string? GetConfigurationValidationError(bool configurationRequired)
     {
         if (string.IsNullOrWhiteSpace(Configuration))

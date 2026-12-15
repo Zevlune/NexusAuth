@@ -212,7 +212,8 @@ public sealed class EmailAccountServiceSecurityTests
         {
             new Fixture(hasEmail: false),
             new Fixture(active: false),
-            new Fixture(userExists: false)
+            new Fixture(userExists: false),
+            new Fixture(provisioned: true)
         })
         {
             await fixture.Service.SendPublicAsync("user@example.test", "login", default);
@@ -402,10 +403,11 @@ public sealed class EmailAccountServiceSecurityTests
         private readonly ISsoSessionService sessions;
         private readonly bool userExists;
 
-        public Fixture(bool hasEmail = true, bool active = true, bool totpEnabled = false, bool totpValid = true, bool userExists = true)
+        public Fixture(bool hasEmail = true, bool active = true, bool totpEnabled = false, bool totpValid = true, bool userExists = true, bool provisioned = false)
         {
             this.userExists = userExists;
-            User = User.Create("alice", CurrentPassword, "Alice", hasEmail ? "user@example.test" : null);
+            User = User.Create("alice", CurrentPassword, "Alice", hasEmail ? "user@example.test" : null,
+                provisionedByCredentialId: provisioned ? Guid.NewGuid() : null);
             if (!active) User.UpdateScimProfile("alice", "Alice", false, email: User.Email);
             TotpValid = totpValid;
 
