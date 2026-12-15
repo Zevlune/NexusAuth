@@ -208,6 +208,44 @@ public class TokenGrantStrategyTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Device_approval_before_reset_or_without_timestamp_is_rejected(bool missing)
+    {
+        var user = User.Create("device-user", "test-password", "Device User");
+        var policy = new TestSecurityPolicy();
+        var cutoff = DateTimeOffset.UtcNow;
+        user.InvalidateTokens(cutoff);
+        var issued = 0;
+        var services = Services();
+        services.AddSingleton(AcceptingDeviceClient());
+        services.AddSingleton(Stub<IUserService>((method, args) =>
+            method.Name == nameof(IUserService.FindByIdAsync) && (Guid)args![0]! == user.Id
+                ? Task.FromResult<User?>(user)
+                : null));
+        services.AddSingleton(Stub<ISecurityPolicyService>((method, _) =>
+            method.Name == nameof(ISecurityPolicyService.CheckUser) ? policy.Service.CheckUser(user) : null));
+        services.AddSingleton(Stub<IDeviceAuthorizationService>((method, _) =>
+            method.Name == nameof(IDeviceAuthorizationService.PollAuthenticatedAsync)
+                ? Task.FromResult(DeviceAuthorizationPollResult.Success(user.Id, "client", OidcScopes.OpenId, missing ? null : cutoff.AddMinutes(-1)))
+                : null));
+        services.AddSingleton(Stub<ITokenService>((_, _) =>
+        {
+            issued++;
+            return null;
+        }));
+
+        using var provider = services.BuildServiceProvider();
+        var result = await ExecuteAsync(provider, Context(new TokenRequest(
+            OAuthGrantTypes.DeviceCode,
+            "client",
+            DeviceCode: "device-code")));
+
+        AssertError(result, 400, "invalid_grant");
+        Assert.Equal(0, issued);
+    }
+
     [Fact]
     public async Task Device_code_poll_for_policy_blocked_user_is_rejected_before_issuance()
     {

@@ -14,6 +14,26 @@ namespace NexusAuth.Host.IntegrationTests;
 
 public sealed class ConsentStorePostgreSqlTests
 {
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    public async Task Outstanding_consent_quota_is_per_user_and_releases_on_denial(bool _)
+    {
+        await using var context = CreateContext();
+        await using var transaction = await context.Database.BeginTransactionAsync();
+        var store = CreateStore(context);
+        var userId = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        await CreateUserAsync(context, userId);
+        await CreateUserAsync(context, second);
+        var first = await store.CreateRequestAsync(userId, "?client_id=demo", default);
+        for (var i = 1; i < ConsentStore.MaxOutstandingRequestsPerUser; ++i)
+            await store.CreateRequestAsync(userId, "?client_id=demo", default);
+        await Assert.ThrowsAsync<ConsentCapacityExceededException>(() => store.CreateRequestAsync(userId, "?client_id=demo", default));
+        Assert.NotEmpty(await store.CreateRequestAsync(second, "?client_id=demo", default));
+        Assert.True(await store.DenyRequestAsync(first, userId, default));
+        Assert.NotEmpty(await store.CreateRequestAsync(userId, "?client_id=demo", default));
+    }
+
     [Fact]
     public void Consent_store_is_auto_registered_from_the_persistence_assembly()
     {

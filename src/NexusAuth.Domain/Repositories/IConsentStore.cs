@@ -38,6 +38,8 @@ public interface IConsentStore : IScopedDependency
         CancellationToken ct);
 }
 
+public sealed class ConsentCapacityExceededException : InvalidOperationException;
+
 public sealed record ConsentRequestState(string Query, bool Remember);
 
 public sealed record ConsentGrantState(string ClientId, string Scope, string? Claims);

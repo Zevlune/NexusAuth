@@ -355,11 +355,11 @@ public class AuthorizeController(
                 return AuthorizationError(redirectUri, normalizedResponseMode, "invalid_request", "Invalid consent request.", state);
 
             var pending = await consentStore.GetRequestAsync(consentId, userId.Value, ct);
-            if (pending is null || !string.Equals(pending.Query, originalQuery, StringComparison.Ordinal))
+            if (pending is null || !MatchesConsent(pending.Query, originalQuery))
                 return AuthorizationError(redirectUri, normalizedResponseMode, "invalid_request", "Invalid consent request.", state);
 
             var approved = await consentStore.ConsumeApprovedRequestAsync(consentId, userId.Value, ct);
-            if (approved is null || !string.Equals(approved.Query, originalQuery, StringComparison.Ordinal))
+            if (approved is null || !MatchesConsent(approved.Query, originalQuery))
                 return AuthorizationError(redirectUri, normalizedResponseMode, "invalid_request", "Consent has expired or was already used.", state);
 
             if (approved.Remember)
@@ -377,7 +377,15 @@ public class AuthorizeController(
                 if (promptValues.Contains(OidcPromptValues.None, StringComparer.Ordinal))
                     return AuthorizationError(redirectUri, normalizedResponseMode, "consent_required", "User consent is required.", state);
 
-                var requestId = await consentStore.CreateRequestAsync(userId.Value, originalQuery, ct);
+                string requestId;
+                try
+                {
+                    requestId = await consentStore.CreateRequestAsync(userId.Value, originalQuery, ct);
+                }
+                catch (ConsentCapacityExceededException)
+                {
+                    return AuthorizationError(redirectUri, normalizedResponseMode, "temporarily_unavailable", "Too many pending consent requests.", state);
+                }
                 return Redirect(Microsoft.AspNetCore.WebUtilities.QueryHelpers.AddQueryString("/consent", "id", requestId));
             }
         }
@@ -574,9 +582,15 @@ public class AuthorizeController(
     /// hand-off parameters are excluded because consent and login append them
     /// without changing the authorization transaction.
     /// </summary>
-    private string GetAuthorizationRequestFingerprint()
+    private string GetAuthorizationRequestFingerprint() => Fingerprint(Request.Query);
+
+    private static bool MatchesConsent(string savedQuery, string currentQuery) =>
+        string.Equals(Fingerprint(Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(savedQuery)),
+            Fingerprint(Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(currentQuery)), StringComparison.Ordinal);
+
+    private static string Fingerprint(IEnumerable<KeyValuePair<string, StringValues>> query)
     {
-        var parameters = Request.Query
+        var parameters = query
             .Where(pair => !string.Equals(pair.Key, ReauthenticationParameterName, StringComparison.Ordinal)
                 && !string.Equals(pair.Key, ConsentParameterName, StringComparison.Ordinal))
             .SelectMany(pair => pair.Value.Select(value =>

@@ -443,10 +443,10 @@ public class OpenIdController(
 
         var subject = User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
         var sid = User.FindFirst("sid")?.Value;
-        if (Guid.TryParse(subject, out var currentUserId) && Guid.TryParse(sid, out _))
+        if (Guid.TryParse(subject, out var currentUserId) && Guid.TryParse(sid, out var sessionId))
         {
-            await _tokenService.RevokeAllUserTokensAsync(currentUserId, ct);
-            await _sessionService.RevokeAllForUserAsync(currentUserId, ct);
+            // RP logout ends this browser session. Account logout remains global.
+            await _sessionService.RevokeAsync(sessionId, currentUserId, ct);
         }
 
         await HttpContext.SignOutAsync(AppWebModule.AuthenticationScheme);

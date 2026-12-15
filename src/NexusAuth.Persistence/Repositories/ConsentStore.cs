@@ -12,14 +12,29 @@ public sealed class ConsentStore(IUnitOfWork unitOfWork) : IConsentStore
         ?? throw new InvalidOperationException("Failed to resolve LuckDbContext.");
     private readonly IUnitOfWork unitOfWork = unitOfWork;
 
+    public const int MaxOutstandingRequestsPerUser = 32;
+
     public async Task<string> CreateRequestAsync(
         Guid userId,
         string query,
         CancellationToken ct)
     {
         var creation = ConsentRequest.Create(userId, query);
+        await using var transaction = dbContext.Database.CurrentTransaction is null
+            ? await dbContext.Database.BeginTransactionAsync(ct) : null;
+        var key = $"nexusauth:consent:{userId:N}";
+        await dbContext.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT pg_advisory_xact_lock(hashtextextended({key}, 0))", ct);
+        var now = DateTimeOffset.UtcNow;
+        var outstanding = await dbContext.Set<ConsentRequest>().CountAsync(request =>
+            request.UserId == userId && request.ExpiresAt > now &&
+            (request.Status == ConsentRequestStatus.Pending || request.Status == ConsentRequestStatus.Approved), ct);
+        if (outstanding >= MaxOutstandingRequestsPerUser)
+            throw new ConsentCapacityExceededException();
         dbContext.Add(creation.Entity);
         await unitOfWork.CommitAsync(ct);
+        if (transaction is not null)
+            await transaction.CommitAsync(ct);
         return creation.RawRequestId;
     }
 
@@ -198,16 +213,20 @@ public sealed class ConsentStore(IUnitOfWork unitOfWork) : IConsentStore
         if (userId == Guid.Empty)
             throw new ArgumentException("A user id is required.", nameof(userId));
 
-        return await dbContext.Set<ConsentGrant>()
-            .AsNoTracking()
+        // A live refresh grant is revocable even when the user declined to
+        // remember consent. Listing it must never imply auto-consent.
+        var now = DateTimeOffset.UtcNow;
+        var remembered = dbContext.Set<ConsentGrant>().AsNoTracking()
             .Where(grant => grant.UserId == userId)
+            .Select(grant => new { grant.ClientId, Scope = grant.ScopeNormalized, grant.Claims });
+        var active = dbContext.Set<RefreshToken>().AsNoTracking()
+            .Where(token => token.UserId == userId && !token.IsRevoked && token.ExpiresAt > now)
+            .Select(token => new { token.ClientId, token.Scope, Claims = token.ClaimsJson });
+        return await remembered.Union(active)
             .OrderBy(grant => grant.ClientId)
-            .ThenBy(grant => grant.ScopeNormalized)
+            .ThenBy(grant => grant.Scope)
             .ThenBy(grant => grant.Claims)
-            .Select(grant => new ConsentGrantState(
-                grant.ClientId,
-                grant.ScopeNormalized,
-                grant.Claims))
+            .Select(grant => new ConsentGrantState(grant.ClientId, grant.Scope, grant.Claims))
             .ToListAsync(ct);
     }
 

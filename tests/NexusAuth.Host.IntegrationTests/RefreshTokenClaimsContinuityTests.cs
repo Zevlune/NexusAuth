@@ -97,6 +97,7 @@ public sealed class RefreshTokenClaimsContinuityTests
         Assert.Equal(claimsJson, ReadClaimsJson(firstRefresh.AccessToken!));
 
         var firstRotated = harness.GetRefreshToken(firstRefresh.RefreshToken!);
+        Assert.Equal(harness.GetRefreshToken(original).ExpiresAt, firstRotated.ExpiresAt);
         Assert.Equal(originalGrantScope, firstRotated.Scope);
         Assert.Equal(claimsJson, firstRotated.ClaimsJson);
 
@@ -106,6 +107,7 @@ public sealed class RefreshTokenClaimsContinuityTests
         Assert.Equal(claimsJson, ReadClaimsJson(secondRefresh.AccessToken!));
 
         var secondRotated = harness.GetRefreshToken(secondRefresh.RefreshToken!);
+        Assert.Equal(firstRotated.ExpiresAt, secondRotated.ExpiresAt);
         Assert.Equal(originalGrantScope, secondRotated.Scope);
         Assert.Equal(claimsJson, secondRotated.ClaimsJson);
 

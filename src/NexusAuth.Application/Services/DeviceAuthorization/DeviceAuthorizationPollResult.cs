@@ -9,8 +9,10 @@ public record DeviceAuthorizationPollResult(
     string? ClientId,
     int Interval)
 {
-    public static DeviceAuthorizationPollResult Success(Guid userId, string clientId, string scope)
-        => new(true, null, null, userId, scope, clientId, 0);
+    public DateTimeOffset? AuthorizedAt { get; init; }
+
+    public static DeviceAuthorizationPollResult Success(Guid userId, string clientId, string scope, DateTimeOffset? authorizedAt = null)
+        => new(true, null, null, userId, scope, clientId, 0) { AuthorizedAt = authorizedAt };
 
     public static DeviceAuthorizationPollResult Failure(string errorCode, string error, int interval = 0)
         => new(false, error, errorCode, Guid.Empty, null, null, interval);

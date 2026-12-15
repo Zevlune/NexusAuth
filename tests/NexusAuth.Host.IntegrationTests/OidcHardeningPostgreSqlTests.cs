@@ -32,6 +32,30 @@ public sealed class OidcHardeningPostgreSqlTests
     [PostgreSqlTheory]
     [Trait("Category", "PostgreSql")]
     [InlineData(true)]
+    public async Task Unremembered_refresh_grant_is_visible_until_family_revocation(bool _)
+    {
+        await using var context = CreateContext();
+        await using var transaction = await context.Database.BeginTransactionAsync();
+        var clientId = $"offline-{Guid.NewGuid():N}";
+        var user = User.Create($"offline-{Guid.NewGuid():N}", "test-password", "Offline");
+        var token = RefreshToken.Create(clientId, user.Id, "openid offline_access").Entity;
+        context.AddRange(user, OAuthClient.Create(clientId, "Offline test"), token);
+        await context.SaveChangesAsync();
+        var unit = new TestUnitOfWork(context);
+        var store = new ConsentStore(unit);
+        var tokens = new RefreshTokenRepository(unit);
+        Assert.Equal(clientId, Assert.Single(await store.ListGrantsAsync(user.Id, default)).ClientId);
+        Assert.Empty(await store.ListGrantsAsync(Guid.NewGuid(), default));
+        Assert.False(await store.HasGrantAsync(user.Id, clientId, token.Scope, null, default));
+        var replacement = RefreshToken.Create(clientId, user.Id, token.Scope).Entity;
+        Assert.NotNull(await tokens.RotateAsync(token.TokenHash, clientId, replacement));
+        Assert.Equal(1, await tokens.RevokeAllForUserAndClientAsync(user.Id, clientId));
+        Assert.Empty(await store.ListGrantsAsync(user.Id, default));
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
     public async Task Grant_exchange_locks_user_security_state_until_transaction_finishes(bool _)
     {
         await using var context = CreateContext();
@@ -243,6 +267,40 @@ public sealed class OidcHardeningPostgreSqlTests
             ("client_id", clientId),
             ("refresh_token", descendant)));
         Assert.Equal("invalid_grant", (await ReadAsync(afterReplay)).GetProperty("error").GetString());
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Family_revocation_waiting_on_rotation_sees_the_committed_replacement(bool _)
+    {
+        var clientId = $"family-{Guid.NewGuid():N}";
+        var userId = Guid.NewGuid();
+        var original = RefreshToken.Create(clientId, userId, OidcScopes.OpenId).Entity;
+        await using var rotation = CreateContext();
+        rotation.AddRange(OAuthClient.Create(clientId, "Family test"), original);
+        await rotation.SaveChangesAsync();
+        await using var transaction = await rotation.Database.BeginTransactionAsync();
+        var next = RefreshToken.Create(clientId, userId, original.Scope).Entity;
+        Assert.NotNull(await new RefreshTokenRepository(new TestUnitOfWork(rotation))
+            .RotateAsync(original.TokenHash, clientId, next));
+
+        await using var revoke = CreateContext();
+        await revoke.Database.OpenConnectionAsync();
+        var pid = ((NpgsqlConnection)revoke.Database.GetDbConnection()).ProcessID;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var pending = new RefreshTokenRepository(new TestUnitOfWork(revoke))
+            .RevokeAllForUserAndClientAsync(userId, clientId, timeout.Token);
+        // Wait for the second connection to block, not for an arbitrary delay.
+        while (!await rotation.Database.SqlQuery<bool>(
+            $"SELECT cardinality(pg_blocking_pids({pid})) > 0 AS \"Value\"").SingleAsync(timeout.Token))
+        {
+            Assert.False(pending.IsCompleted);
+            await Task.Delay(10, timeout.Token);
+        }
+        await transaction.CommitAsync(timeout.Token);
+        Assert.Equal(1, await pending);
+        Assert.False(await revoke.RefreshTokens.AnyAsync(t => t.ClientId == clientId && !t.IsRevoked));
     }
 
     [PostgreSqlTheory]

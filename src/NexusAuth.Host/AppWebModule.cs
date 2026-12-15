@@ -159,7 +159,7 @@ public class AppWebModule : LuckAppModule
                 options.Cookie.HttpOnly = true;
                 options.Cookie.SameSite = SameSiteMode.Lax;
                 options.LoginPath = "/account/login";
-                options.SlidingExpiration = true;
+                options.SlidingExpiration = false;
                 options.ExpireTimeSpan = TimeSpan.FromMinutes(30);
                 options.EventsType = typeof(ISsoCookieAuthenticationEvents);
             });
@@ -258,6 +258,8 @@ public class AppWebModule : LuckAppModule
             return RateLimitPartition.GetNoLimiter("unlimited");
 
         var address = ClientIpConfiguration.GetAddress(context);
+        if (context.Connection.RemoteIpAddress is { AddressFamily: System.Net.Sockets.AddressFamily.InterNetworkV6, IsIPv4MappedToIPv6: false } ipv6)
+            address = Convert.ToHexString(ipv6.GetAddressBytes().AsSpan(0, 8)) + "/64";
         if (string.IsNullOrWhiteSpace(address))
             address = "unknown";
 
@@ -277,6 +279,10 @@ public class AppWebModule : LuckAppModule
 
     private static (string? Family, int TokenLimit) GetRateLimitFamily(PathString path, string method)
     {
+        if (path.StartsWithSegments("/connect/authorize"))
+            return ("authorize", 120);
+        if (path.StartsWithSegments("/account") && (HttpMethods.IsGet(method) || HttpMethods.IsHead(method)))
+            return (null, 0);
         if (path.StartsWithSegments("/account/forgot-password") || path.StartsWithSegments("/account/email"))
             return ("email", 10);
         if (path.StartsWithSegments("/account/login"))

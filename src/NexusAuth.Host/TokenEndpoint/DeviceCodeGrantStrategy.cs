@@ -64,6 +64,10 @@ public class DeviceCodeGrantStrategy(
             if (user is not { IsActive: true } || !securityPolicyService.CheckUser(user).IsSuccess)
                 return (new BadRequestObjectResult(new { error = "invalid_grant", error_description = "The user account is no longer active." }), false);
 
+            // Compare after taking the same row lock used throughout issuance.
+            if (user.TokenInvalidBefore is { } cutoff && (result.AuthorizedAt is null || result.AuthorizedAt <= cutoff))
+                return (new BadRequestObjectResult(new { error = "invalid_grant", error_description = "Device approval is no longer valid." }), false);
+
             TokenIssueResult accessTokenResult;
             string? refreshToken;
             string? idToken = null;
