@@ -18,7 +18,7 @@ public sealed class TokenSigningProviderTests
     [InlineData(TokenSigningMode.RsaKeyFile, "signing.json")]
     public void Unified_path_is_used_in_development_and_production(TokenSigningMode mode, string filename)
     {
-        var directory = CreateTemporaryDirectory();
+        var directory = CreateTemporaryDirectoryPath();
         try
         {
             var options = Options.Create(new JwtOptions
@@ -42,7 +42,8 @@ public sealed class TokenSigningProviderTests
         }
         finally
         {
-            Directory.Delete(directory, recursive: true);
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
         }
     }
 
@@ -51,7 +52,7 @@ public sealed class TokenSigningProviderTests
     [InlineData(TokenSigningMode.RsaKeyFile)]
     public void Unified_path_does_not_generate_missing_files_in_production(TokenSigningMode mode)
     {
-        var directory = CreateTemporaryDirectory();
+        var directory = CreateTemporaryDirectoryPath();
         try
         {
             var options = Options.Create(new JwtOptions
@@ -66,14 +67,15 @@ public sealed class TokenSigningProviderTests
         }
         finally
         {
-            Directory.Delete(directory, recursive: true);
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
         }
     }
 
     [Fact]
     public void Certificate_source_can_publish_a_public_only_previous_certificate()
     {
-        var directory = CreateTemporaryDirectory();
+        var directory = CreateTemporaryDirectoryPath();
         try
         {
             var pfxPath = Path.Combine(directory, "current.pfx");
@@ -106,23 +108,26 @@ public sealed class TokenSigningProviderTests
         }
         finally
         {
-            Directory.Delete(directory, recursive: true);
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
         }
     }
 
     [Fact]
     public void Rsa_key_file_source_loads_the_existing_legacy_format()
     {
-        var directory = CreateTemporaryDirectory();
+        var directory = CreateTemporaryDirectoryPath();
         try
         {
             var path = Path.Combine(directory, "signing-key.json");
             using var rsa = RSA.Create(2048);
-            File.WriteAllText(path, JsonSerializer.Serialize(new
-            {
-                KeyId = "rsa-file-key",
-                PrivateKeyPkcs8 = Convert.ToBase64String(rsa.ExportRSAPrivateKey()),
-            }));
+            TokenSigningKeySourceUtilities.WriteNewSecretFile(
+                path,
+                JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    KeyId = "rsa-file-key",
+                    PrivateKeyPkcs8 = Convert.ToBase64String(rsa.ExportRSAPrivateKey()),
+                }));
             var source = new RsaKeyFileTokenSigningKeySource();
 
             using var material = source.Load(new TokenSigningKeySourceContext(
@@ -140,7 +145,8 @@ public sealed class TokenSigningProviderTests
         }
         finally
         {
-            Directory.Delete(directory, recursive: true);
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
         }
     }
 
@@ -255,12 +261,8 @@ public sealed class TokenSigningProviderTests
         return new JwtSecurityTokenHandler().WriteToken(token);
     }
 
-    private static string CreateTemporaryDirectory()
-    {
-        var path = Path.Combine(Path.GetTempPath(), $"nexusauth-signing-tests-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(path);
-        return path;
-    }
+    private static string CreateTemporaryDirectoryPath() =>
+        Path.Combine(Path.GetTempPath(), $"nexusauth-signing-tests-{Guid.NewGuid():N}");
 
     private static void CreateCertificateFiles(string pfxPath, string cerPath, string password)
     {
@@ -275,7 +277,9 @@ public sealed class TokenSigningProviderTests
         using var current = currentRequest.CreateSelfSigned(
             DateTimeOffset.UtcNow.AddMinutes(-1),
             DateTimeOffset.UtcNow.AddDays(1));
-        File.WriteAllBytes(pfxPath, current.Export(X509ContentType.Pfx, password));
+        TokenSigningKeySourceUtilities.WriteNewSecretFile(
+            pfxPath,
+            current.Export(X509ContentType.Pfx, password));
 
         using var previousRsa = RSA.Create(2048);
         var previousRequest = new CertificateRequest(

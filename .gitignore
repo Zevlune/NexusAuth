@@ -301,3 +301,6 @@ deploy/direct/production-init.sql
 admin/src/NexusAuth.Workbench.Api/appsettings.Production.json
 deploy/direct/workbench.appsettings.json
 docker/workbench.private.appsettings.json
+
+deploy/direct/sso.appsettings.json
+*.p12

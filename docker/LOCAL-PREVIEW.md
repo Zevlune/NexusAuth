@@ -25,6 +25,8 @@ cp .env.example .env
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
 ```
 
+基础 [`docker-compose.yml`](../docker-compose.yml) 保持 Production 安全默认：Host 使用生产型配置模板、HTTPS 占位域名和 `CookieSecurePolicy=Always`，Swagger 默认关闭，日志、签名材料和 Data Protection 密钥使用命名卷。`docker-compose.local.yml` 是隔离本地演示的唯一显式入口：它只在该覆盖文件中把 Host 切到 `Development`，挂载 [`host.local.appsettings.json`](host.local.appsettings.json) 和 [`workbench.local.appsettings.json`](workbench.local.appsettings.json)，启用本地 HTTP、`SameAsRequest` Cookie、localhost WebAuthn 和 Swagger。不要把这些本地值复制到生产模板。
+
 ## 3. 暴露凭据的轮换
 
 已有部署如果使用过曾经暴露的凭据，应保留现有数据卷，先备份数据库和必要的私有配置，再在计划窗口内通过受控的数据库管理流程轮换账号口令。将新口令同步到 `.env` 的 `POSTGRES_PASSWORD` 和 `NEXUSAUTH_DATABASE_CONNECTION_STRING`。不要为了轮换凭据默认丢弃已有卷；只有在另行确认数据可丢弃并完成必要备份后，才重建开发数据卷。
@@ -64,4 +66,4 @@ Host 的 Issuer 配置在 `docker/host.local.appsettings.json`，Workbench 的 A
 docker compose -f docker-compose.yml -f docker-compose.local.yml exec -T db psql -U nexusauth -d nexusauth -v ON_ERROR_STOP=1 -f /docker-entrypoint-initdb.d/010-local-demo.sql
 ```
 
-数据库、签名材料和 Data Protection 密钥均持久化在项目命名卷中。常规停止使用 `docker compose -f docker-compose.yml -f docker-compose.local.yml stop`，保留数据。HTTP 入口仅绑定本机回环地址。本地演示密码与固定 SCIM 测试凭据仅用于此预览环境。
+数据库、签名材料、Data Protection 密钥和日志均持久化在项目命名卷中。常规停止使用 `docker compose -f docker-compose.yml -f docker-compose.local.yml stop`，保留数据。HTTP 入口仅绑定本机回环地址。本地演示密码与固定 SCIM 测试凭据仅用于此预览环境。

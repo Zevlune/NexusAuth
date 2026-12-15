@@ -1,0 +1,7 @@
+# Explicit opt-in for isolated local WebAuthn/Passkey demonstrations only.
+services:
+  webauthn-nexusauth-sso:
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+    volumes:
+      - ./docker/webauthn-host.local.appsettings.json:/app/appsettings.Development.json:ro

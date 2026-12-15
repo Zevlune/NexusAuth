@@ -29,6 +29,9 @@ public sealed class CertificateTokenSigningKeySource : ITokenSigningKeySource
         var certificate = LoadCertificate(certificatePath, options.Password);
         try
         {
+            if (certificate.HasPrivateKey)
+                TokenSigningKeySourceUtilities.EnsureExistingSecretPermissions(certificatePath);
+
             using var publicRsa = certificate.GetRSAPublicKey();
             if (publicRsa is null)
                 throw new InvalidOperationException("JWT signing certificate does not contain an RSA public key.");
@@ -85,9 +88,6 @@ public sealed class CertificateTokenSigningKeySource : ITokenSigningKeySource
 
     private static void CreateSigningCertificate(string certificatePath, string? password)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(certificatePath)
-            ?? throw new InvalidOperationException("JWT signing certificate directory is invalid."));
-
         using var rsa = RSA.Create(2048);
         var request = new CertificateRequest(
             "CN=NexusAuth Token Signing",
@@ -101,7 +101,8 @@ public sealed class CertificateTokenSigningKeySource : ITokenSigningKeySource
         using var certificate = request.CreateSelfSigned(
             DateTimeOffset.UtcNow.AddMinutes(-5),
             DateTimeOffset.UtcNow.AddYears(5));
-        File.WriteAllBytes(certificatePath, certificate.Export(X509ContentType.Pfx, password ?? string.Empty));
-        TokenSigningKeySourceUtilities.RestrictFilePermissions(certificatePath);
+        TokenSigningKeySourceUtilities.WriteNewSecretFile(
+            certificatePath,
+            certificate.Export(X509ContentType.Pfx, password ?? string.Empty));
     }
 }

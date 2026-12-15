@@ -1,6 +1,31 @@
 {
   "ConnectionStrings": { "Default": "Host=db;Port=5432;Database=nexusauth;Username=nexusauth;Password=REPLACE_WITH_DATABASE_PASSWORD;Search Path=nexusauth" },
-  "Jwt": { "Issuer": "https://sso.example.com", "DefaultAudience": "NexusAuth", "SigningMode": "Certificate", "SigningPath": "/run/secrets/nexusauth-signing.pfx", "SigningPassword": "REPLACE_WITH_SIGNING_PASSWORD", "AccessTokenLifetimeMinutes": 60, "RefreshTokenLifetimeMinutes": 43200 },
+  "Jwt": {
+    "Issuer": "https://sso.example.com",
+    "DefaultAudience": "NexusAuth",
+    "SigningMode": "Certificate",
+    "SigningPath": "/run/secrets/nexusauth-signing.pfx",
+    "SigningPassword": "REPLACE_WITH_SIGNING_PASSWORD",
+    "AccessTokenLifetimeMinutes": 60,
+    "RefreshTokenLifetimeMinutes": 43200
+  },
+  "Security": {
+    "CookieSecurePolicy": "Always"
+  },
+  "ClientIp": {
+    "ForwardedHeadersEnabled": true,
+    "KnownProxies": "",
+    "KnownNetworks": "172.30.57.0/28",
+    "ForwardLimit": 1
+  },
+  "SelfRegistration": { "Enabled": false },
+  "WebAuthn": {
+    "Enabled": false,
+    "RelyingPartyId": "sso.example.com",
+    "RelyingPartyName": "NexusAuth",
+    "Origins": ["https://sso.example.com"]
+  },
+  "Swagger": { "Enabled": false },
   "Smtp": { "Enabled": false },
   "Scim": { "Enabled": true },
   "BootstrapAdmin": { "Username": "", "Password": "" }

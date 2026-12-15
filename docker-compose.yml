@@ -1,6 +1,8 @@
+# Production-safe defaults. Terminate TLS at a trusted ingress proxy; use
+# docker-compose.local.yml for the explicitly isolated local HTTP preview.
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     environment:
       TZ: Asia/Shanghai
       POSTGRES_USER: ${POSTGRES_USER:-nexusauth}
@@ -26,17 +28,20 @@ services:
       dockerfile: src/NexusAuth.Host/Dockerfile
     environment:
       TZ: Asia/Shanghai
-      ASPNETCORE_ENVIRONMENT: ${NEXUSAUTH_SSO_ENVIRONMENT:-Development}
+      ASPNETCORE_ENVIRONMENT: ${NEXUSAUTH_SSO_ENVIRONMENT:-Production}
       ConnectionStrings__Default: ${NEXUSAUTH_DATABASE_CONNECTION_STRING:?Set NEXUSAUTH_DATABASE_CONNECTION_STRING}
       Jwt__SigningPassword: ${NEXUSAUTH_SIGNING_PASSWORD:?Set NEXUSAUTH_SIGNING_PASSWORD}
     volumes:
-      - ${NEXUSAUTH_HOST_APPSETTINGS_FILE:-./docker/host.appsettings.json}:/app/appsettings.${NEXUSAUTH_SSO_ENVIRONMENT:-Development}.json:ro
+      - ${NEXUSAUTH_HOST_APPSETTINGS_FILE:-./docker/host.appsettings.json}:/app/appsettings.${NEXUSAUTH_SSO_ENVIRONMENT:-Production}.json:ro
       - nexusauth-signing-key:/app/App_Data
-      - nexusauth-sso-keys:/root/.aspnet/DataProtection-Keys
-      - ./logs/sso:/app/logs
+      - nexusauth-sso-keys:/home/app/.aspnet/DataProtection-Keys
+      - nexusauth-sso-logs:/app/logs
     depends_on:
       db:
         condition: service_healthy
+    networks:
+      - default
+      - sso-proxy
     ports:
       - "127.0.0.1:5100:8080"
     healthcheck:
@@ -63,8 +68,8 @@ services:
         condition: service_healthy
     volumes:
       - ${NEXUSAUTH_WORKBENCH_APPSETTINGS_FILE:-./docker/workbench.appsettings.json}:/app/appsettings.${ASPNETCORE_ENVIRONMENT:-Production}.json:ro
-      - nexusauth-admin-keys:/root/.aspnet/DataProtection-Keys
-      - ./logs/workbench:/app/logs
+      - nexusauth-admin-keys:/home/app/.aspnet/DataProtection-Keys
+      - nexusauth-workbench-logs:/app/logs
     networks:
       - default
       - workbench-proxy
@@ -102,6 +107,13 @@ services:
 
 networks:
   default:
+  # Attach only a TLS-terminating ingress proxy to this internal network. Keep
+  # the subnet aligned with ClientIp:KnownNetworks in the Host appsettings.
+  sso-proxy:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${NEXUSAUTH_SSO_PROXY_SUBNET:-172.30.57.0/28}
   # The Dashboard nginx is the only workload on this network besides the
   # Workbench API, which trusts X-Forwarded-For only from this subnet. Keep it
   # equal to Security:KnownNetworks in the mounted Workbench appsettings.
@@ -118,4 +130,6 @@ volumes:
   nexusauth-db-data:
   nexusauth-signing-key:
   nexusauth-sso-keys:
+  nexusauth-sso-logs:
   nexusauth-admin-keys:
+  nexusauth-workbench-logs:

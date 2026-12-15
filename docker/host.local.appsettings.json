@@ -2,8 +2,23 @@
   "ConnectionStrings": {
     "Default": ""
   },
-  "Jwt": { "Issuer": "http://localhost:5100", "SigningMode": "Certificate", "SigningPassword": "" },
+  "Jwt": {
+    "Issuer": "http://localhost:5100",
+    "SigningMode": "Certificate",
+    "SigningPath": "App_Data/development-signing-certificate.pfx",
+    "SigningPassword": ""
+  },
+  "Security": {
+    "CookieSecurePolicy": "SameAsRequest"
+  },
+  "ClientIp": {
+    "ForwardedHeadersEnabled": false,
+    "KnownProxies": "",
+    "KnownNetworks": "",
+    "ForwardLimit": 1
+  },
   "SelfRegistration": { "Enabled": true },
   "WebAuthn": { "Enabled": true, "RelyingPartyId": "localhost", "RelyingPartyName": "NexusAuth", "Origins": ["http://localhost:5100"], "ChallengeLifetimeSeconds": 300 },
-  "SliderCaptcha": { "Enabled": true }
+  "SliderCaptcha": { "Enabled": true },
+  "Swagger": { "Enabled": true }
 }

@@ -41,3 +41,11 @@ location / {
 需要真实来源时，应在仍能看到客户端 IP 的入口部署反向代理（例如宿主机 Nginx），由该入口覆盖转发头，再配置其在容器内观察到的连接地址为可信代理。单纯把 Nginx 也放进同一个 Docker Desktop NAT 后面无法补回已经丢失的 IP。通过 localhost 访问时真实来源通常是 `127.0.0.1` 或 `::1`，而不是机器的公网地址。
 
 历史记录中已丢失的原始来源无法追溯补回；新的代理配置只影响之后的请求。
+
+## 随附 Compose 的 Host 代理边界
+
+根目录 `docker-compose.yml`、`docker-compose.webauthn.yml` 和 `deploy/direct/compose.yml` 让 `sso` 同时接入内部网络 `sso-proxy`，默认子网为 `172.30.57.0/28`，可通过 `NEXUSAUTH_SSO_PROXY_SUBNET` 覆盖。生产型 Host 配置 [`host.appsettings.json`](host.appsettings.json)、[`webauthn-host.appsettings.json`](webauthn-host.appsettings.json) 和 [`sso.appsettings.example.json`](../deploy/direct/sso.appsettings.example.json) 显式启用 `ClientIp:ForwardedHeadersEnabled`，并只信任这个代理子网。
+
+这些 Compose 把 SSO 发布端口绑定在 `127.0.0.1`。只有 TLS 终止代理容器应接入 `sso-proxy`，不要让客户端或其他工作负载加入该网络。本地预览配置 [`host.local.appsettings.json`](host.local.appsettings.json) 和 [`webauthn-host.local.appsettings.json`](webauthn-host.local.appsettings.json) 关闭转发头处理，避免本机演示接受伪造值。
+
+Workbench API 使用同样的边界，但配置节为 `Security:ForwardedHeadersEnabled`、`Security:KnownProxies` 和 `Security:KnownNetworks`，对应 `workbench-proxy` 网络，默认 `172.30.56.0/28`。

@@ -5,8 +5,12 @@ services:
     volumes:
       - ${NEXUSAUTH_WORKBENCH_APPSETTINGS_FILE:-./docker/workbench.local.appsettings.json}:/app/appsettings.${ASPNETCORE_ENVIRONMENT:-Production}.json:ro
   sso:
+    environment:
+      # Development is opt-in only through this local override so the signing
+      # certificate can be generated in the isolated preview environment.
+      ASPNETCORE_ENVIRONMENT: Development
     volumes:
-      - ./docker/host.local.appsettings.json:/app/appsettings.${NEXUSAUTH_SSO_ENVIRONMENT:-Development}.json:ro
+      - ./docker/host.local.appsettings.json:/app/appsettings.Development.json:ro
   db:
     volumes:
       - ./docker/local-demo-seed.sql:/docker-entrypoint-initdb.d/010-local-demo.sql:ro
