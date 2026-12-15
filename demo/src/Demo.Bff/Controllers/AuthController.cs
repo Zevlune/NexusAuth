@@ -213,6 +213,13 @@ public class AuthController : ControllerBase
     [AllowAnonymous]
     public async Task<IActionResult> Logout(CancellationToken ct)
     {
+        if (!IsTrustedLogoutOrigin())
+        {
+            return StatusCode(
+                StatusCodes.Status403Forbidden,
+                new { error = "untrusted_logout_origin" });
+        }
+
         var session = _oidcBffService.ReadSession(User);
 
         // 先清除本地会话，保证即使 NexusAuth 不可用，本地 Cookie 也一定会被删除。
@@ -261,4 +268,50 @@ public class AuthController : ControllerBase
 
     private static string HashBrowserBinding(string browserBinding) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(browserBinding)));
+
+    private bool IsTrustedLogoutOrigin()
+    {
+        var originValues = Request.Headers["Origin"];
+        if (originValues.Count > 0)
+        {
+            return originValues.Count == 1
+                && IsTrustedOriginValue(originValues[0], allowPath: false);
+        }
+
+        var refererValues = Request.Headers["Referer"];
+        return refererValues.Count == 1
+            && IsTrustedOriginValue(refererValues[0], allowPath: true);
+    }
+
+    private bool IsTrustedOriginValue(string? value, bool allowPath)
+    {
+        if (string.IsNullOrWhiteSpace(value)
+            || !Uri.TryCreate(value, UriKind.Absolute, out var sourceUri)
+            || !IsHttpUri(sourceUri)
+            || !Uri.TryCreate(_oidcBffService.FrontendBaseUrl, UriKind.Absolute, out var frontendUri)
+            || !IsHttpUri(frontendUri))
+        {
+            return false;
+        }
+
+        if (!allowPath
+            && (sourceUri.AbsolutePath != "/"
+                || sourceUri.Query.Length != 0
+                || sourceUri.Fragment.Length != 0))
+        {
+            return false;
+        }
+
+        return Uri.Compare(
+            sourceUri,
+            frontendUri,
+            UriComponents.SchemeAndServer,
+            UriFormat.UriEscaped,
+            StringComparison.OrdinalIgnoreCase) == 0;
+    }
+
+    private static bool IsHttpUri(Uri uri) =>
+        (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        && string.IsNullOrEmpty(uri.UserInfo);
 }
