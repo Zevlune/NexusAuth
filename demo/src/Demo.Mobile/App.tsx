@@ -176,8 +176,8 @@ export default function App() {
     if (result.type !== "success" || !result.url) throw new Error("LOGIN_CANCELLED");
     const { ticket } = validateCallback(result.url, pkce.state);
     const session = await exchange(ticket, pkce.verifier);
-    await writeSessionToken(session.sessionToken);
     const current = await profile(session.sessionToken);
+    await writeSessionToken(session.sessionToken);
     setSession(current);
   }), [runExclusive, setSession]);
 

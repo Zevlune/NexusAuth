@@ -18,3 +18,9 @@ Use a development build (`npm run ios` or `npm run android`) so the native callb
 Run the TypeScript check with `npm run typecheck`.
 
 The app never collects a password or contains a client secret. The PKCE verifier remains in memory during the browser round trip, and only the session token is stored in SecureStore.
+
+Session storage uses the `nexusauth.demo.session` keychain service with
+`WHEN_UNLOCKED_THIS_DEVICE_ONLY`, and the `expo-secure-store` config plugin
+explicitly enables Android backup exclusion. See
+[RELEASE-ACCEPTANCE.md](RELEASE-ACCEPTANCE.md) for the release credential
+lifecycle, artifact checks, and isolated-device acceptance record.
