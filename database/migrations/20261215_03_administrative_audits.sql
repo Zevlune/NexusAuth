@@ -30,6 +30,20 @@ CREATE TABLE IF NOT EXISTS nexusauth.administrative_audit_logs (
         CHECK (status_code BETWEEN 100 AND 599)
 );
 
+COMMENT ON TABLE nexusauth.administrative_audit_logs IS 'Workbench 管理员写操作审计记录';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.id IS '审计记录的唯一标识';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.occurred_at IS '操作发生时间';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.audit_outcome IS '审计结果：Succeeded、Denied、Failed 或 Faulted';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.audit_action IS '执行的管理操作名称';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.actor_id IS '执行操作的用户标识';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.authentication IS '请求认证方式';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.http_method IS 'HTTP 请求方法';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.status_code IS 'HTTP 响应状态码';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.target_id IS '被操作对象的标识';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.credential_id IS '使用的凭据标识';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.route IS '处理请求的路由';
+COMMENT ON COLUMN nexusauth.administrative_audit_logs.trace_id IS '请求链路追踪标识';
+
 CREATE INDEX IF NOT EXISTS ix_administrative_audit_logs_occurred_at
     ON nexusauth.administrative_audit_logs (occurred_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS ix_administrative_audit_logs_action_occurred_at

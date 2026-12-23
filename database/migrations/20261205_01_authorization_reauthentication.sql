@@ -41,11 +41,26 @@ CREATE TABLE IF NOT EXISTS nexusauth.authorization_reauthentication_requests (
         )
 );
 
+COMMENT ON TABLE nexusauth.authorization_reauthentication_requests IS 'OAuth 授权流程中的一次性重新认证请求';
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.id IS '重新认证请求的唯一标识';
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.request_id_hash IS 'OAuth 请求标识的 Base64Url 哈希值';
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.browser_binding_hash IS '浏览器绑定信息的 Base64Url 哈希值';
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.authorization_request_hash IS '授权请求内容的 Base64Url 哈希值';
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.authenticated_after IS '要求用户最近认证晚于此时间';
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.user_id IS '完成绑定的用户标识';
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.session_id IS '完成绑定的单点登录会话标识';
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.created_at IS '重新认证请求创建时间';
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.expires_at IS '重新认证请求过期时间';
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.bound_at IS '请求绑定用户和会话的时间';
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.consumed_at IS '请求被消费的时间';
+
 -- Rolling upgrades may encounter the original table without the cookie binding.
 -- Existing in-flight rows become unusable and are left for the normal cleanup job
 -- instead of being deleted by a schema migration.
 ALTER TABLE nexusauth.authorization_reauthentication_requests
     ADD COLUMN IF NOT EXISTS browser_binding_hash varchar(43);
+
+COMMENT ON COLUMN nexusauth.authorization_reauthentication_requests.browser_binding_hash IS '浏览器绑定信息的 Base64Url 哈希值';
 
 DO $$
 BEGIN

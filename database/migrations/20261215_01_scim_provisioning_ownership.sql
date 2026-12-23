@@ -38,7 +38,7 @@ END
 $$;
 
 COMMENT ON COLUMN nexusauth.users.provisioned_by_credential_id IS
-    'SCIM credential that provisioned and owns this user. NULL users are outside every SCIM credential scope.';
+    '创建并拥有该用户的 SCIM 凭据标识；为空时表示该用户不属于任何 SCIM 凭据的管理范围。';
 
 DROP INDEX IF EXISTS ix_users_external_id;
 

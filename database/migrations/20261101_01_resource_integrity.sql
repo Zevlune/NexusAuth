@@ -75,6 +75,9 @@ ALTER TABLE nexusauth.oauth_clients
 ALTER TABLE nexusauth.api_resources
     ADD COLUMN IF NOT EXISTS is_system_managed boolean NOT NULL DEFAULT false;
 
+COMMENT ON COLUMN nexusauth.oauth_clients.is_system_managed IS '是否为系统管理的 OAuth 客户端，不允许普通管理操作删除或修改';
+COMMENT ON COLUMN nexusauth.api_resources.is_system_managed IS '是否为系统管理的 API 资源，不允许普通管理操作删除或修改';
+
 CREATE UNIQUE INDEX IF NOT EXISTS ix_api_resources_audience
     ON nexusauth.api_resources (audience);
 
