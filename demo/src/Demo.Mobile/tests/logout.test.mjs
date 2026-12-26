@@ -44,3 +44,13 @@ test("a failed local delete still attempts remote revocation and reports the err
   }), /storage/);
   assert.equal(called, true);
 });
+
+test("logout without a stored token clears local state without revocation", async () => {
+  let cleared = false;
+  let called = false;
+  await logoutLocally(null, async (notice) => { cleared = true; assert.equal(notice, undefined); }, async () => {
+    called = true;
+  });
+  assert.equal(cleared, true);
+  assert.equal(called, false);
+});
