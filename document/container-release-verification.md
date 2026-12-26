@@ -1,0 +1,24 @@
+# 容器镜像发布与验证
+
+三个手动发布工作流只接受 `Zevlune/NexusAuth` 的 `main`，并要求输入尚不存在的版本标签，例如 `1.2.3` 或 `1.2.3-rc1`。`latest` 和其他可变标签不允许用于这些工作流。发布前会运行完整 PR CI，构建一次镜像，并扫描其高危和严重漏洞。任何检查失败都会终止后续发布。
+
+工作流把扫描通过的镜像推送到以运行编号区分的候选标签，为该镜像摘要生成 GitHub 签名来源证明，验证仓库、发布工作流、`main` 和源提交后，再将同一摘要复制到版本标签。候选标签可能在失败后保留，不能将其视为发布版本。版本标签会在发布前再次检查。Docker Hub 必须额外启用适用于版本标签的不可变标签策略并限制镜像推送权限，避免其他并发发布者在检查后覆盖标签。验证失败时停止部署并排查，不忽略错误。
+
+部署时记录已审核工作流输出的镜像摘要，并在拉取前以该摘要验证来源。以下示例中的摘要和提交值必须替换为实际发布记录中的值。验证者需要能访问对应 GitHub 仓库的制品证明，以及 Docker Hub 镜像。
+
+```sh
+docker login
+gh auth login
+image=18790997531/nexusauth
+digest=sha256:REPLACE_WITH_RELEASE_DIGEST
+commit=REPLACE_WITH_MAIN_COMMIT
+gh attestation verify "oci://docker.io/$image@$digest" \
+  --repo Zevlune/NexusAuth \
+  --signer-workflow Zevlune/NexusAuth/.github/workflows/nexus-auth-release.yml \
+  --source-ref refs/heads/main --source-digest "$commit"
+docker pull "docker.io/$image@$digest"
+```
+
+Workbench API 和 Dashboard 使用各自镜像名及其发布记录中的摘要。不要只凭标签或签名存在判断成功，验证命令必须返回成功。仓库访问、身份验证或证明不可用时按验证失败处理。
+
+Host 与 Workbench API 的构建镜像和运行镜像使用带版本标签的 SHA-256 摘要固定。当前 AMD64 配置分别声明 SDK `10.0.405` 及 ASP.NET Core / .NET `10.0.16`。维护者更新时，应从官方注册表核对目标平台镜像清单、镜像配置中的版本和摘要，一起更新版本标签及摘要，在隔离环境执行构建、集成测试和漏洞扫描。后续安全补丁按同样流程更新，不能让浮动标签自动改变构建输入。

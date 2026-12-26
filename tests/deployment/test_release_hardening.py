@@ -1,0 +1,111 @@
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / '.github/workflows/nexus-auth-release.yml'
+BASH = (
+    'C:/Program Files/Git/bin/bash.exe'
+    if Path('C:/Program Files/Git/bin/bash.exe').exists()
+    else shutil.which('bash')
+)
+
+
+def step_script(start: str, end: str | None = None) -> str:
+    workflow = WORKFLOW.read_text(encoding='utf-8')
+    step = workflow.split(start, 1)[1]
+    if end:
+        step = step.split(end, 1)[0]
+    return textwrap.dedent(step.split('        run: |\n', 1)[1])
+
+
+class ReleaseHardeningTests(unittest.TestCase):
+    def test_actions_are_pinned_and_checks_precede_publish(self) -> None:
+        workflows = list((ROOT / '.github/workflows').glob('*.yml'))
+        for workflow in workflows:
+            with self.subTest(workflow=workflow.name):
+                for action in re.findall(r'(?m)^\s*(?:-\s*)?uses:\s*(\S+)', workflow.read_text(encoding='utf-8')):
+                    if not action.startswith('./'):
+                        self.assertRegex(action, r'@[0-9a-f]{40}$')
+        release = WORKFLOW.read_text(encoding='utf-8')
+        self.assertIn('uses: ./.github/workflows/pr-ci.yml', release)
+        self.assertIn('needs: [validate, checks]', release)
+        self.assertLess(release.index('      - name: Scan image'), release.index('      - name: Push scanned candidate'))
+        self.assertLess(release.index('      - name: Sign image provenance'), release.index('      - name: Verify provenance and promote'))
+        self.assertIn("exit-code: '1'", release)
+
+    def test_runtime_pins_include_a_fixed_supported_patch(self) -> None:
+        runtime_images = []
+        for relative in ('src/NexusAuth.Host/Dockerfile', 'admin/src/NexusAuth.Workbench.Api/Dockerfile'):
+            contents = (ROOT / relative).read_text(encoding='utf-8')
+            match = re.search(r'^FROM (mcr\.microsoft\.com/dotnet/aspnet:(\d+)\.(\d+)\.(\d+)@sha256:[0-9a-f]{64}) AS runtime$', contents, re.MULTILINE)
+            self.assertIsNotNone(match, relative)
+            self.assertGreaterEqual(tuple(map(int, match.groups()[1:])), (10, 0, 16))
+            runtime_images.append(match.group(1))
+        self.assertEqual(runtime_images[0], runtime_images[1])
+
+    @unittest.skipUnless(BASH, 'Bash is required to execute the release validation script')
+    def test_release_validation_rejects_untrusted_inputs_and_existing_tags(self) -> None:
+        script = step_script('      - id: input\n', '\n  checks:')
+        with tempfile.TemporaryDirectory() as temp:
+            env = os.environ | {
+                'GITHUB_REPOSITORY': 'Zevlune/NexusAuth',
+                'GITHUB_REF': 'refs/heads/main',
+                'GITHUB_OUTPUT': (Path(temp) / 'outputs').as_posix(),
+                'TARGET': 'host',
+                'IMAGE_TAG': '1.2.3',
+                'MOCK_STATUS': '404',
+            }
+            for changes, expected in (
+                ({}, 0),
+                ({'GITHUB_REF': 'refs/heads/feature'}, 1),
+                ({'GITHUB_REPOSITORY': 'other/repository'}, 1),
+                ({'IMAGE_TAG': 'latest'}, 1),
+                ({'IMAGE_TAG': '1.2.3;echo injected'}, 1),
+                ({'TARGET': 'unknown'}, 1),
+                ({'MOCK_STATUS': '200'}, 1),
+                ({'MOCK_STATUS': '503'}, 1),
+            ):
+                with self.subTest(changes=changes):
+                    result = subprocess.run(
+                        [BASH, '-eo', 'pipefail', '-c', 'curl() { printf "%s" "$MOCK_STATUS"; }\n' + script],
+                        env=env | changes, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    @unittest.skipUnless(BASH, 'Bash is required to execute the release promotion script')
+    def test_unverified_provenance_cannot_promote_an_image(self) -> None:
+        script = step_script('      - name: Verify provenance and promote\n')
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / 'docker.log'
+            env = os.environ | {
+                'GITHUB_REPOSITORY': 'Zevlune/NexusAuth',
+                'GITHUB_SHA': 'a' * 40,
+                'IMAGE': '18790997531/nexusauth',
+                'IMAGE_TAG': '1.2.3',
+                'DIGEST': 'sha256:' + 'b' * 64,
+                'MOCK_LOG': log.as_posix(),
+                'MOCK_STATUS': '404',
+            }
+            mocks = 'curl() { printf "%s" "$MOCK_STATUS"; }\n' + \
+                'gh() { return "$MOCK_VERIFY"; }\n' + \
+                'docker() { printf "%s\\n" "$*" >> "$MOCK_LOG"; }\n'
+            for verdict, status, expected in (('1', '404', 1), ('0', '200', 1), ('0', '404', 0)):
+                with self.subTest(verdict=verdict, status=status):
+                    result = subprocess.run(
+                        [BASH, '-eo', 'pipefail', '-c', mocks + script],
+                        env=env | {'MOCK_VERIFY': verdict, 'MOCK_STATUS': status},
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertEqual(log.exists(), expected == 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

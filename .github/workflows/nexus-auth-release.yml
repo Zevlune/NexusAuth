@@ -1,0 +1,139 @@
+name: Verified image release
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      tag:
+        required: true
+        type: string
+    secrets:
+      dockerhub_username:
+        required: true
+      dockerhub_token:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-release-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      image: ${{ steps.input.outputs.image }}
+      dockerfile: ${{ steps.input.outputs.dockerfile }}
+    steps:
+      - id: input
+        env:
+          TARGET: ${{ inputs.target }}
+          IMAGE_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$GITHUB_REPOSITORY" != Zevlune/NexusAuth || "$GITHUB_REF" != refs/heads/main ]]; then
+            echo '::error::Only main of Zevlune/NexusAuth can publish an image.'
+            exit 1
+          fi
+          if [[ ${#IMAGE_TAG} -gt 128 || ! "$IMAGE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9]+)*$ ]]; then
+            echo '::error::Use a new version tag, for example 1.0.8 or 1.0.8-rc1.'
+            exit 1
+          fi
+          case "$TARGET" in
+            host) image=18790997531/nexusauth; dockerfile=src/NexusAuth.Host/Dockerfile ;;
+            api) image=18790997531/nexusauth-workbench-api; dockerfile=admin/src/NexusAuth.Workbench.Api/Dockerfile ;;
+            dashboard) image=18790997531/nexusauth-workbench-dashboard; dockerfile=admin/src/NexusAuth.Workbench.Dashboard/Dockerfile ;;
+            *) echo '::error::Unknown image target.'; exit 1 ;;
+          esac
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            "https://hub.docker.com/v2/namespaces/${image%/*}/repositories/${image#*/}/tags/$IMAGE_TAG")
+          if [[ "$status" != 404 ]]; then
+            echo "::error::The tag exists or its availability could not be verified (HTTP $status)."
+            exit 1
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "dockerfile=$dockerfile" >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/pr-ci.yml
+
+  publish:
+    needs: [validate, checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ${{ needs.validate.outputs.image }}
+      IMAGE_TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build image for scanning
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ${{ needs.validate.outputs.dockerfile }}
+          platforms: linux/amd64
+          load: true
+          tags: nexusauth-release:scan
+      - name: Scan image
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          image-ref: nexusauth-release:scan
+          version: v0.69.3
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.dockerhub_username }}
+          password: ${{ secrets.dockerhub_token }}
+      - name: Push scanned candidate
+        id: push
+        shell: bash
+        run: |
+          candidate="docker.io/$IMAGE:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker tag nexusauth-release:scan "$candidate"
+          docker push "$candidate" | tee "$RUNNER_TEMP/image-push.log"
+          digest=$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$RUNNER_TEMP/image-push.log" | tail -n 1)
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo '::error::Could not determine the pushed candidate digest.'
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Sign image provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: docker.io/${{ needs.validate.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+      - name: Verify provenance and promote
+        shell: bash
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            "https://hub.docker.com/v2/namespaces/${IMAGE%/*}/repositories/${IMAGE#*/}/tags/$IMAGE_TAG")
+          if [[ "$status" != 404 ]]; then
+            echo "::error::The tag exists or its availability could not be verified (HTTP $status)."
+            exit 1
+          fi
+          gh attestation verify "oci://docker.io/$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/nexus-auth-release.yml" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
+          docker buildx imagetools create --prefer-index=false --tag "docker.io/$IMAGE:$IMAGE_TAG" "docker.io/$IMAGE@$DIGEST"
+          gh attestation verify "oci://docker.io/$IMAGE:$IMAGE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/nexus-auth-release.yml" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
