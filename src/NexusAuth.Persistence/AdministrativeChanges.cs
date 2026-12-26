@@ -5,19 +5,32 @@ public sealed class AdministrativeChanges : IDisposable
 {
     private readonly DbContext db;
     private readonly HashSet<string> changes = new(StringComparer.Ordinal);
+    private readonly List<string> pending = [];
+    private readonly HashSet<string> committed = new(StringComparer.Ordinal);
 
     public AdministrativeChanges(DbContext db)
     {
         this.db = db;
         db.SavingChanges += Capture;
+        db.SavedChanges += Saved;
     }
 
     public Guid? TargetId { get; private set; }
     public Guid? CredentialId { get; private set; }
     public string Summary => string.Join(", ", changes.Order(StringComparer.Ordinal));
+    public string CommittedSummary => string.Join(", ", committed.Order(StringComparer.Ordinal));
+
+    private void Saved(object? sender, SavedChangesEventArgs args)
+    {
+        changes.UnionWith(pending);
+        // An explicit transaction can still roll back after SaveChanges returns.
+        if (db.Database.CurrentTransaction is null && System.Transactions.Transaction.Current is null)
+            committed.UnionWith(pending);
+    }
 
     private void Capture(object? sender, SavingChangesEventArgs args)
     {
+        pending.Clear();
         foreach (var entry in db.ChangeTracker.Entries())
         {
             if (entry.State is not (EntityState.Added or EntityState.Modified or EntityState.Deleted)
@@ -41,7 +54,7 @@ public sealed class AdministrativeChanges : IDisposable
             var entity = entry.Metadata.ClrType.Name;
             if (entry.State != EntityState.Modified)
             {
-                changes.Add($"{entity}.{entry.State}");
+                pending.Add($"{entity}.{entry.State}");
                 continue;
             }
 
@@ -55,10 +68,14 @@ public sealed class AdministrativeChanges : IDisposable
                         $" +{after.Except(before).Count()} -{before.Except(after).Count()}",
                     _ => " changed"
                 };
-                changes.Add($"{entity}.{field.Metadata.Name}{detail}");
+                pending.Add($"{entity}.{field.Metadata.Name}{detail}");
             }
         }
     }
 
-    public void Dispose() => db.SavingChanges -= Capture;
+    public void Dispose()
+    {
+        db.SavingChanges -= Capture;
+        db.SavedChanges -= Saved;
+    }
 }

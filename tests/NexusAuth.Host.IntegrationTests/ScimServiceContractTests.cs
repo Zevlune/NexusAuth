@@ -68,6 +68,7 @@ public sealed class ScimServiceContractTests
 
         Assert.Equal(ScimCredentialValidationResult.InsufficientScope, authorization.Result);
         Assert.Null(authorization.CredentialId);
+        Assert.Equal(credential.Id, authorization.DeniedCredentialId);
         Assert.False(recorded);
     }
 }
