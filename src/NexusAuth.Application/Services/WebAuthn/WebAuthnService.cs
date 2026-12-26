@@ -65,6 +65,7 @@ public sealed class WebAuthnService(
         WebAuthnCredentialRegistration registration,
         DateTimeOffset? expectedTokenInvalidBefore,
         DateTimeOffset authorizationExpiresAt,
+        IReadOnlyCollection<Guid> expectedTotpCredentialIds,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(registration);
@@ -87,6 +88,7 @@ public sealed class WebAuthnService(
                 credential,
                 expectedTokenInvalidBefore,
                 authorizationExpiresAt,
+                expectedTotpCredentialIds,
                 ct))
         {
             logger.LogWarning(

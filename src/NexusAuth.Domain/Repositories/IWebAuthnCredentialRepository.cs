@@ -9,6 +9,7 @@ public interface IWebAuthnCredentialRepository : IEntityRepository<WebAuthnCrede
         WebAuthnCredential credential,
         DateTimeOffset? expectedTokenInvalidBefore,
         DateTimeOffset authorizationExpiresAt,
+        IReadOnlyCollection<Guid> expectedTotpCredentialIds,
         CancellationToken ct = default);
     Task<WebAuthnCredential?> FindByCredentialIdAsync(byte[] credentialId, CancellationToken ct = default);
     Task<IReadOnlyList<WebAuthnCredential>> GetEnabledForUserAsync(Guid userId, CancellationToken ct = default);

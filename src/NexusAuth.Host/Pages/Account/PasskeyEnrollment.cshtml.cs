@@ -151,6 +151,7 @@ public sealed class PasskeyEnrollmentModel(
                     request.DisplayName),
                 enrollment.TokenInvalidBefore,
                 enrollment.ExpiresAt,
+                authorization.TotpCredentialIds!,
                 ct);
             if (!registered)
                 return InvalidEnrollment();
@@ -193,15 +194,18 @@ public sealed class PasskeyEnrollmentModel(
         if (string.IsNullOrWhiteSpace(enrollment.TotpFactorState))
             return new EnrollmentAuthorization(EnrollmentAuthorizationStatus.Invalid, enrollment, user, validatedAt);
 
-        var currentFactorState = TotpFactorState.Capture(
-            await totpService.GetCredentialsAsync(enrollment.UserId, ct));
+        var credentialIds = (await totpService.GetCredentialsAsync(enrollment.UserId, ct))
+            .Where(credential => credential.IsEnabled)
+            .Select(credential => credential.Id)
+            .ToArray();
+        var currentFactorState = TotpFactorState.Capture(credentialIds);
         if (!string.Equals(
                 currentFactorState,
                 enrollment.TotpFactorState,
                 StringComparison.Ordinal))
             return new EnrollmentAuthorization(EnrollmentAuthorizationStatus.Invalid, enrollment, user, validatedAt);
 
-        return new EnrollmentAuthorization(EnrollmentAuthorizationStatus.Authorized, enrollment, user, validatedAt);
+        return new EnrollmentAuthorization(EnrollmentAuthorizationStatus.Authorized, enrollment, user, validatedAt, credentialIds);
     }
 
     private BadRequestObjectResult InvalidEnrollment() =>
@@ -221,5 +225,6 @@ public sealed class PasskeyEnrollmentModel(
         EnrollmentAuthorizationStatus Status,
         WebAuthnEnrollmentState? Enrollment,
         User? User,
-        DateTimeOffset ValidatedAt);
+        DateTimeOffset ValidatedAt,
+        Guid[]? TotpCredentialIds = null);
 }

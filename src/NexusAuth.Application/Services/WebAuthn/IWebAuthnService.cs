@@ -37,6 +37,7 @@ public interface IWebAuthnService : IScopedDependency
         WebAuthnCredentialRegistration registration,
         DateTimeOffset? expectedTokenInvalidBefore,
         DateTimeOffset authorizationExpiresAt,
+        IReadOnlyCollection<Guid> expectedTotpCredentialIds,
         CancellationToken ct = default);
 
     Task CompleteAuthenticationAsync(
