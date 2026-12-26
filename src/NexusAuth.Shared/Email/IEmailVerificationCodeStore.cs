@@ -12,6 +12,7 @@ public interface IEmailVerificationCodeStore : IScopedDependency
         byte[] salt,
         DateTimeOffset now,
         TimeSpan lifetime,
+        TimeSpan cooldown,
         int maxAttempts,
         CancellationToken cancellationToken = default);
 

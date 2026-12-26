@@ -647,6 +647,16 @@ CREATE INDEX IF NOT EXISTS ix_email_verification_challenges_expires_at
 CREATE INDEX IF NOT EXISTS ix_email_verification_challenges_email_expires_at
     ON nexusauth.email_verification_challenges (normalized_email, expires_at);
 
+CREATE TABLE IF NOT EXISTS nexusauth.email_verification_events (
+    email_hash bytea NOT NULL,
+    is_failure boolean NOT NULL,
+    occurred_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_email_verification_events_budget
+    ON nexusauth.email_verification_events (email_hash, is_failure, occurred_at);
+CREATE INDEX IF NOT EXISTS ix_email_verification_events_cleanup
+    ON nexusauth.email_verification_events (occurred_at);
+
 -- Administrative audit metadata
 CREATE TABLE IF NOT EXISTS nexusauth.administrative_audit_logs (
     id              uuid            NOT NULL,
@@ -661,11 +671,12 @@ CREATE TABLE IF NOT EXISTS nexusauth.administrative_audit_logs (
     credential_id   uuid,
     route           varchar(256)    NOT NULL,
     trace_id        varchar(128)    NOT NULL,
+    changes         varchar(2048)   NOT NULL DEFAULT '',
     CONSTRAINT pk_administrative_audit_logs PRIMARY KEY (id),
     CONSTRAINT ck_administrative_audit_logs_outcome
         CHECK (audit_outcome IN ('Succeeded', 'Denied', 'Failed', 'Faulted')),
     CONSTRAINT ck_administrative_audit_logs_authentication
-        CHECK (authentication IN ('Bearer', 'Cookie', 'Anonymous', 'Unknown')),
+        CHECK (authentication IN ('Bearer', 'Cookie', 'Anonymous', 'Unknown', 'SCIM')),
     CONSTRAINT ck_administrative_audit_logs_http_method
         CHECK (http_method IN ('POST', 'PUT', 'PATCH', 'DELETE')),
     CONSTRAINT ck_administrative_audit_logs_status_code

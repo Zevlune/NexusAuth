@@ -13,4 +13,5 @@ public sealed record WorkbenchAdministrativeAuditLogDto(
     Guid? TargetId,
     Guid? CredentialId,
     string Route,
-    string TraceId);
+    string TraceId,
+    string Changes = "");

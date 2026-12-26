@@ -9,10 +9,6 @@ namespace NexusAuth.Persistence.Repositories;
 public sealed class EmailVerificationCodeStore(NexusAuth.Persistence.DbContext dbContext)
     : IEmailVerificationCodeStore
 {
-    private const string LockChallengeKeySql = """
-        SELECT pg_advisory_xact_lock(hashtextextended(@challenge_key, 0));
-        """;
-
     private const string HasValidChallengeSql = """
         SELECT EXISTS (
             SELECT 1
@@ -86,6 +82,7 @@ public sealed class EmailVerificationCodeStore(NexusAuth.Persistence.DbContext d
         byte[] salt,
         DateTimeOffset now,
         TimeSpan lifetime,
+        TimeSpan cooldown,
         int maxAttempts,
         CancellationToken cancellationToken = default)
     {
@@ -108,11 +105,12 @@ public sealed class EmailVerificationCodeStore(NexusAuth.Persistence.DbContext d
 
         try
         {
-            await AcquireChallengeLockAsync(
-                connection,
-                transaction,
-                challengeKey,
-                cancellationToken);
+            // All purposes and bindings share one mailbox budget. Lock before reading
+            // either the budget or the challenge so a waiting transaction sees the commit.
+            await using var gate = new NpgsqlCommand(
+                "SELECT pg_advisory_xact_lock(hashtextextended(@email, 0))", connection, transaction);
+            gate.Parameters.AddWithValue("email", normalizedEmail);
+            await gate.ExecuteNonQueryAsync(cancellationToken);
 
             if (await HasValidChallengeAsync(
                     connection,
@@ -127,6 +125,11 @@ public sealed class EmailVerificationCodeStore(NexusAuth.Persistence.DbContext d
                     EmailVerificationSendStatus.ExistingCode);
             }
 
+            var budget = await CheckBudgetAsync(connection, transaction, normalizedEmail, utcNow,
+                cooldown, failure: false, cancellationToken);
+            if (budget is not null)
+                return budget;
+
             await UpsertChallengeAsync(
                 connection,
                 transaction,
@@ -139,6 +142,7 @@ public sealed class EmailVerificationCodeStore(NexusAuth.Persistence.DbContext d
                 utcNow,
                 cancellationToken);
 
+            await RecordEventAsync(connection, transaction, normalizedEmail, utcNow, false, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return new EmailVerificationSendReservation(EmailVerificationSendStatus.Reserved);
         }
@@ -201,6 +205,14 @@ public sealed class EmailVerificationCodeStore(NexusAuth.Persistence.DbContext d
 
         try
         {
+            await using var gate = new NpgsqlCommand("""
+                SELECT normalized_email, pg_advisory_xact_lock(hashtextextended(normalized_email, 0))
+                FROM nexusauth.email_verification_challenges WHERE challenge_key = @key
+                """, connection, transaction);
+            gate.Parameters.AddWithValue("key", challengeKey);
+            if (await gate.ExecuteScalarAsync(cancellationToken) is not string email)
+                return false;
+
             var challenge = await LockChallengeAsync(
                 connection,
                 transaction,
@@ -223,6 +235,10 @@ public sealed class EmailVerificationCodeStore(NexusAuth.Persistence.DbContext d
                 return false;
             }
 
+            if (await CheckBudgetAsync(connection, transaction, email, utcNow,
+                    TimeSpan.Zero, failure: true, cancellationToken) is not null)
+                return false;
+
             var candidateHash = HashCode(challenge.Salt, code);
             if (CryptographicOperations.FixedTimeEquals(candidateHash, challenge.CodeHash))
             {
@@ -239,6 +255,7 @@ public sealed class EmailVerificationCodeStore(NexusAuth.Persistence.DbContext d
                 return true;
             }
 
+            await RecordEventAsync(connection, transaction, email, utcNow, true, cancellationToken);
             var failedAttempts = challenge.FailedAttempts + 1;
             if (failedAttempts >= maxAttempts)
             {
@@ -288,17 +305,43 @@ public sealed class EmailVerificationCodeStore(NexusAuth.Persistence.DbContext d
         }
     }
 
-    private static async Task AcquireChallengeLockAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        string challengeKey,
-        CancellationToken cancellationToken)
+    private static async Task<EmailVerificationSendReservation?> CheckBudgetAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, string email,
+        DateTimeOffset now, TimeSpan cooldown, bool failure, CancellationToken ct)
     {
-        await using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = LockChallengeKeySql;
-        command.Parameters.Add(Parameter("challenge_key", NpgsqlDbType.Varchar, challengeKey));
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT max(occurred_at), count(*) FILTER (WHERE occurred_at > @hour), count(*)
+            FROM nexusauth.email_verification_events
+            WHERE email_hash = @hash AND is_failure = @failure AND occurred_at > @day
+            """, connection, transaction);
+        command.Parameters.AddWithValue("hash", SHA256.HashData(Encoding.UTF8.GetBytes(email)));
+        command.Parameters.AddWithValue("failure", failure);
+        command.Parameters.AddWithValue("hour", now.AddHours(-1));
+        command.Parameters.AddWithValue("day", now.AddDays(-1));
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        if (!failure && !reader.IsDBNull(0))
+        {
+            var remaining = reader.GetFieldValue<DateTimeOffset>(0) + cooldown - now;
+            if (remaining > TimeSpan.Zero)
+                return new(EmailVerificationSendStatus.Cooldown, (int)Math.Ceiling(remaining.TotalSeconds));
+        }
+        if (reader.GetInt64(1) >= 10 || reader.GetInt64(2) >= 30)
+            return new(EmailVerificationSendStatus.LimitReached);
+        return null;
+    }
+
+    private static async Task RecordEventAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        string email, DateTimeOffset now, bool failure, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO nexusauth.email_verification_events (email_hash, is_failure, occurred_at)
+            VALUES (@hash, @failure, @now)
+            """, connection, transaction);
+        command.Parameters.AddWithValue("hash", SHA256.HashData(Encoding.UTF8.GetBytes(email)));
+        command.Parameters.AddWithValue("failure", failure);
+        command.Parameters.AddWithValue("now", now);
+        await command.ExecuteNonQueryAsync(ct);
     }
 
     private static async Task<bool> HasValidChallengeAsync(

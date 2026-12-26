@@ -1,5 +1,9 @@
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
+using Microsoft.EntityFrameworkCore;
+using NexusAuth.Domain.AggregateRoots.OAuthClients;
+using NexusAuth.Domain.Entities;
+using NexusAuth.Persistence;
 using NexusAuth.Workbench.Api.Audit;
 using Npgsql;
 using Xunit;
@@ -43,6 +47,7 @@ public sealed class WorkbenchAdministrativeAuditPostgreSqlTests
                 "credential_id",
                 "route",
                 "trace_id",
+                "changes",
             ],
             columns);
         Assert.DoesNotContain(columns, column =>
@@ -65,7 +70,7 @@ public sealed class WorkbenchAdministrativeAuditPostgreSqlTests
             now,
             "Workbench.Tests.Persistence." + Guid.NewGuid().ToString("N"),
             "Succeeded",
-            StatusCodes.Status204NoContent);
+            StatusCodes.Status204NoContent) with { Changes = "OAuthClient.RedirectUris +1 -0" };
 
         try
         {
@@ -94,6 +99,7 @@ public sealed class WorkbenchAdministrativeAuditPostgreSqlTests
             Assert.Null(item.CredentialId);
             Assert.Equal(auditEvent.Route, item.Route);
             Assert.Equal(auditEvent.TraceId, item.TraceId);
+            Assert.Equal(auditEvent.Changes, item.Changes);
             Assert.True(
                 (item.OccurredAt - auditEvent.OccurredAt).Duration()
                 <= TimeSpan.FromMicroseconds(1));
@@ -173,6 +179,34 @@ public sealed class WorkbenchAdministrativeAuditPostgreSqlTests
         {
             await DeleteRowsAsync(events.Select(auditEvent => auditEvent.Id).ToArray());
         }
+    }
+
+    [WorkbenchPostgreSqlFact]
+    public async Task Creation_and_update_capture_server_ids_and_redacted_differences_only()
+    {
+        await using var db = new Persistence.DbContext(new DbContextOptionsBuilder<Persistence.DbContext>()
+            .UseNpgsql(ConnectionString()).Options);
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        var created = ScimServicePrincipalCredential.Create($"audit-{Guid.NewGuid():N}");
+        using (var changes = new AdministrativeChanges(db))
+        {
+            db.Add(created.Entity);
+            await db.SaveChangesAsync();
+            Assert.Equal(created.Entity.Id, changes.CredentialId);
+            Assert.Equal(created.Entity.Id, changes.TargetId);
+            Assert.Equal("ScimServicePrincipalCredential.Added", changes.Summary);
+        }
+
+        var client = OAuthClient.Create($"audit-{Guid.NewGuid():N}", "Test");
+        db.Add(client);
+        await db.SaveChangesAsync();
+        using var update = new AdministrativeChanges(db);
+        client.Update(redirectUris: ["https://fictional.example.test/callback"], isActive: false);
+        await db.SaveChangesAsync();
+        Assert.Equal(client.Id, update.TargetId);
+        Assert.Contains("OAuthClient.RedirectUris +1 -0", update.Summary);
+        Assert.Contains("OAuthClient.IsActive True->False", update.Summary);
+        Assert.DoesNotContain("fictional", update.Summary);
     }
 
     private static WorkbenchPostgreSqlAdministrativeAuditStore CreateStore()

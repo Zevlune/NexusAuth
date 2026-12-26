@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Controllers;
+using NexusAuth.Persistence;
 using NexusAuth.Workbench.Api.Authentication;
 using NexusAuth.Workbench.Api.Authorization;
 
@@ -45,6 +46,7 @@ public sealed class WorkbenchAdministrativeAuditMiddleware
             return;
         }
 
+        using var changes = new AdministrativeChanges(context.RequestServices.GetRequiredService<Persistence.DbContext>());
         Exception? failure = null;
         try
         {
@@ -60,6 +62,7 @@ public sealed class WorkbenchAdministrativeAuditMiddleware
             var auditEvent = CreateAuditEvent(
                 context,
                 action,
+                changes,
                 failure,
                 timeProvider.GetUtcNow());
             try
@@ -83,6 +86,7 @@ public sealed class WorkbenchAdministrativeAuditMiddleware
     private static WorkbenchAdministrativeAuditEvent CreateAuditEvent(
         HttpContext context,
         ControllerActionDescriptor action,
+        AdministrativeChanges changes,
         Exception? failure,
         DateTimeOffset occurredAt)
     {
@@ -99,6 +103,7 @@ public sealed class WorkbenchAdministrativeAuditMiddleware
                 _ => "Failed",
             };
 
+        var succeeded = outcome == "Succeeded";
         return new WorkbenchAdministrativeAuditEvent(
             Guid.NewGuid(),
             occurredAt,
@@ -108,10 +113,11 @@ public sealed class WorkbenchAdministrativeAuditMiddleware
             ReadAuthentication(context),
             context.Request.Method,
             statusCode,
-            ReadGuidRouteValue(context, "id"),
-            ReadGuidRouteValue(context, "credentialId"),
+            ReadGuidRouteValue(context, "id", succeeded ? changes.TargetId : null),
+            ReadGuidRouteValue(context, "credentialId", succeeded ? changes.CredentialId : null),
             action.AttributeRouteInfo?.Template ?? string.Empty,
-            context.TraceIdentifier);
+            context.TraceIdentifier,
+            succeeded ? changes.Summary : string.Empty);
     }
 
     private static string ReadActorId(ClaimsPrincipal user) =>
@@ -144,10 +150,10 @@ public sealed class WorkbenchAdministrativeAuditMiddleware
         return identities.Length == 0 ? "Anonymous" : "Unknown";
     }
 
-    private static string ReadGuidRouteValue(HttpContext context, string key) =>
+    private static string ReadGuidRouteValue(HttpContext context, string key, Guid? fallback) =>
         Guid.TryParse(context.Request.RouteValues.GetValueOrDefault(key)?.ToString(), out var id)
             ? id.ToString("D")
-            : "none";
+            : fallback?.ToString("D") ?? "none";
 
     private static bool IsWriteMethod(string method) =>
         HttpMethods.IsPost(method)

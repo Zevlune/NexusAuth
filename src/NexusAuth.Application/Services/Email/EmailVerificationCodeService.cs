@@ -51,7 +51,7 @@ public sealed class EmailVerificationCodeService(
         var reservation = await limiter.ReserveAsync(normalizedEmail, now, cooldown, SendWindow, MaxSendsPerWindow,
             ct => store.TryReserveSendAsync(
                 normalizedEmail, purpose, challengeKey, code, salt, now,
-                lifetime, MaxAttempts, ct),
+                lifetime, cooldown, MaxAttempts, ct),
             cancellationToken).ConfigureAwait(false);
 
         switch (reservation.Status)

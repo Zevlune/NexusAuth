@@ -3,6 +3,8 @@ using System.Text;
 using Luck.Framework.UnitOfWorks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using NexusAuth.Application.Services.Email;
 using NexusAuth.Persistence.Repositories;
 using NexusAuth.Shared.Email;
 using Npgsql;
@@ -471,6 +473,119 @@ public sealed class EmailVerificationCodePostgreSqlTests
         }
     }
 
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    public async Task Independent_hosts_share_rolling_send_budget_even_after_delivery_failure(bool _)
+    {
+        await InstallMigrationTwiceAsync();
+        var email = UniqueEmail();
+        var clock = new TestClock();
+        var sender = new TestSender();
+        ServiceProvider Host() => new ServiceCollection()
+            .AddSingleton<EmailSendRateLimiter>()
+            .AddSingleton<IEmailSender>(sender)
+            .AddScoped(_ => CreateContext())
+            .AddScoped<IEmailVerificationCodeStore, EmailVerificationCodeStore>()
+            .BuildServiceProvider();
+        EmailVerificationCodeService Service(ServiceProvider host) => new(
+            host.GetRequiredService<IServiceScopeFactory>(), Options.Create(new SmtpOptions { Enabled = true }), clock);
+
+        await using var hostA = Host();
+        await using var hostB = Host();
+        var a = Service(hostA);
+        var b = Service(hostB);
+        try
+        {
+            sender.Fail = true;
+            await Assert.ThrowsAsync<IOException>(() => a.SendAsync(email, "login", "first"));
+            sender.Fail = false;
+            var cooldown = await Assert.ThrowsAsync<EmailCodeRequestException>(() =>
+                b.SendAsync(email.ToUpperInvariant(), "reset-password", "second"));
+            Assert.Equal(60, cooldown.RetryAfterSeconds);
+            for (var i = 1; i < 10; i++)
+            {
+                clock.Minutes = i;
+                await (i % 2 == 0 ? a : b).SendAsync(email, "login", $"account-{i}");
+            }
+            clock.Minutes = 10;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => b.SendAsync(email, "login", "extra"));
+            Assert.Equal(10, sender.Attempts);
+            clock.Minutes = 60;
+            await b.SendAsync(email, "login", "next");
+            Assert.Equal(11, sender.Attempts);
+            for (var i = 11; i < 30; i++)
+            {
+                clock.Minutes = i / 10 * 60 + i % 10;
+                await (i % 2 == 0 ? a : b).SendAsync(email, "login", $"account-{i}");
+            }
+            clock.Minutes = 180;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => a.SendAsync(email, "login", "daily"));
+            clock.Minutes = 24 * 60;
+            await a.SendAsync(email, "login", "daily");
+            Assert.Equal(31, sender.Attempts);
+        }
+        finally
+        {
+            await CleanupAsync(email);
+        }
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    public async Task Concurrent_failures_across_challenges_exhaust_one_mailbox_budget(bool _)
+    {
+        await InstallMigrationTwiceAsync();
+        var email = UniqueEmail();
+        var now = DateTimeOffset.UtcNow;
+        await using var first = CreateContext();
+        await using var second = CreateContext();
+        var a = CreateStore(first);
+        var b = CreateStore(second);
+        try
+        {
+            for (var i = 0; i < 3; i++)
+            {
+                var key = UniqueChallengeKey();
+                var time = now.AddMinutes(i);
+                Assert.Equal(EmailVerificationSendStatus.Reserved,
+                    (await ReserveAsync(a, email, key, Code, DeterministicSalt(key), time)).Status);
+                if (i < 2)
+                {
+                    await Task.WhenAll(Enumerable.Range(0, MaxAttempts).Select(async n =>
+                        Assert.False(await (n % 2 == 0 ? a : b).TryMatchAsync(key, "wrong", time, MaxAttempts, true))));
+                }
+                Assert.False(await b.TryMatchAsync(key, Code, time, MaxAttempts, true));
+            }
+            var fresh = UniqueChallengeKey();
+            now = now.AddHours(1);
+            await ReserveAsync(a, email, fresh, Code, DeterministicSalt(fresh), now);
+            Assert.True(await b.TryMatchAsync(fresh, Code, now, MaxAttempts, true));
+        }
+        finally
+        {
+            await CleanupAsync(email);
+        }
+    }
+
+    private sealed class TestClock : TimeProvider
+    {
+        public int Minutes { get; set; }
+        public override DateTimeOffset GetUtcNow() =>
+            new DateTimeOffset(2030, 1, 2, 12, 0, 0, TimeSpan.Zero).AddMinutes(Minutes);
+    }
+
+    private sealed class TestSender : IEmailSender
+    {
+        public bool Fail { get; set; }
+        public int Attempts { get; private set; }
+
+        public Task SendAsync(string to, string subject, string textBody, CancellationToken ct = default)
+        {
+            Attempts++;
+            return Fail ? Task.FromException(new IOException()) : Task.CompletedTask;
+        }
+    }
+
     private static Task<EmailVerificationSendReservation> ReserveAsync(
         EmailVerificationCodeStore store,
         string normalizedEmail,
@@ -486,6 +601,7 @@ public sealed class EmailVerificationCodePostgreSqlTests
             salt,
             now,
             Lifetime,
+            TimeSpan.FromMinutes(1),
             MaxAttempts,
             CancellationToken.None);
 
@@ -493,6 +609,8 @@ public sealed class EmailVerificationCodePostgreSqlTests
     {
         var scriptPath = FindMigrationScript();
         var script = await File.ReadAllTextAsync(scriptPath, CancellationToken.None);
+        script += Environment.NewLine + await File.ReadAllTextAsync(
+            Path.Combine(Path.GetDirectoryName(scriptPath)!, "20261226_01_email_verification_events.sql"));
         await using var connection = new NpgsqlConnection(ConnectionString());
         await connection.OpenAsync(CancellationToken.None);
 
@@ -613,6 +731,8 @@ public sealed class EmailVerificationCodePostgreSqlTests
         await context.Database.ExecuteSqlInterpolatedAsync($"""
             DELETE FROM nexusauth.email_verification_challenges
             WHERE normalized_email = {normalizedEmail};
+            DELETE FROM nexusauth.email_verification_events
+            WHERE email_hash = {SHA256.HashData(Encoding.UTF8.GetBytes(normalizedEmail))};
             """, CancellationToken.None);
     }
 

@@ -104,6 +104,19 @@ public sealed class AuthenticationDataCleanupRepository(IUnitOfWork unitOfWork)
             maxBatchesPerType,
             ct);
 
+        for (var batch = 0; batch < maxBatchesPerType; batch++)
+        {
+            var deleted = await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                DELETE FROM nexusauth.email_verification_events WHERE ctid IN (
+                    SELECT ctid FROM nexusauth.email_verification_events
+                    WHERE occurred_at <= {now.AddDays(-1)}
+                    ORDER BY occurred_at LIMIT {batchSize} FOR UPDATE SKIP LOCKED
+                )
+                """, ct);
+            if (deleted < batchSize)
+                break;
+        }
+
         return new AuthenticationDataCleanupResult(
             authorizationCodes,
             refreshTokens,
