@@ -139,14 +139,20 @@ public sealed class WorkbenchAdministrationAuthorizationFixture : IDisposable
                     method.Name == nameof(ILoginAuditService.GetPagedAsync)
                         ? new PagedResult<LoginAuditLogDto>([], 0, 1, 10)
                         : null));
-                Replace(services, RecordingDispatchProxy.Create<IOpenApiCredentialService>((method, _) =>
-                    method.Name == nameof(IOpenApiCredentialService.GetAllAsync)
-                        ? Array.Empty<OpenApiCredentialSummary>()
-                        : null));
-                Replace(services, RecordingDispatchProxy.Create<IScimCredentialService>((method, _) =>
-                    method.Name == nameof(IScimCredentialService.GetAllAsync)
-                        ? Array.Empty<ScimCredentialSummary>()
-                        : null));
+                Replace(services, RecordingDispatchProxy.Create<IOpenApiCredentialService>((method, args) =>
+                    method.Name switch
+                    {
+                        nameof(IOpenApiCredentialService.GetAllAsync) => Array.Empty<OpenApiCredentialSummary>(),
+                        nameof(IOpenApiCredentialService.RevokeAsync) => (Guid)args![0]! == TargetUserId,
+                        _ => null,
+                    }));
+                Replace(services, RecordingDispatchProxy.Create<IScimCredentialService>((method, args) =>
+                    method.Name switch
+                    {
+                        nameof(IScimCredentialService.GetAllAsync) => Array.Empty<ScimCredentialSummary>(),
+                        nameof(IScimCredentialService.RevokeAsync) => (Guid)args![0]! == TargetUserId,
+                        _ => null,
+                    }));
                 Replace(services, RecordingDispatchProxy.Create<IPasskeyManagementService>((method, _) =>
                     method.Name switch
                     {
