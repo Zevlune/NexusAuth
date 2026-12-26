@@ -24,7 +24,7 @@ session.
 
 | Scenario | Expected result |
 | --- | --- |
-| Logout | `deleteSessionToken` removes the SecureStore entry; reopening the app stays logged out. Provider revocation is best effort and does not block local deletion. |
+| Logout | `deleteSessionToken` removes the SecureStore entry; reopening the app stays logged out. Provider revocation runs in the background and its result is not displayed; the app warns that revocation is unconfirmed. |
 | Account switch | The app has one session slot. Logout must clear the previous user before another account signs in; a new token is written only after callback exchange and profile validation succeed. |
 | Uninstall and reinstall | Android uninstall deletes app data and SecureStore. iOS Keychain items can survive app uninstall; on reinstall the token is restored only if the local backend still accepts `/api/mobile/profile`, a `401` deletes it, and a network failure leaves it for retry. |
 | Backup and restore | A different device must start logged out. iOS `THIS_DEVICE_ONLY` prevents migration but does not guarantee deletion on the original device. Test same-device restore separately and apply the profile check used for reinstall. Android backup/data-extraction rules must exclude the SecureStore shared preferences. |

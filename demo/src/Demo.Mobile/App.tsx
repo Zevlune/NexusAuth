@@ -14,6 +14,7 @@ import {
 import { API_BASE_URL, CALLBACK_URL } from "./src/config";
 import { exchange, friendlyError, isUnauthorized, login, logout, profile, refresh } from "./src/api";
 import { createPkcePair } from "./src/crypto";
+import { logoutLocally } from "./src/logout";
 import { deleteSessionToken, readSessionToken, writeSessionToken } from "./src/session";
 import type { OidcUser, SessionResponse } from "./src/types";
 
@@ -193,12 +194,7 @@ export default function App() {
 
   const handleLogout = useCallback(() => runExclusive(async () => {
     const token = await readSessionToken();
-    let revocationConfirmed = false;
-    try {
-      if (token) revocationConfirmed = (await logout(token)).revoked;
-    } finally {
-      await clearSession(revocationConfirmed ? undefined : "已退出本机登录，但服务端未确认撤销会话。");
-    }
+    await logoutLocally(token, clearSession, logout);
   }), [clearSession, runExclusive]);
 
   const isLoading = screenState === "loading";
