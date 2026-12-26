@@ -90,6 +90,7 @@ internal sealed class OidcTestProvider : HttpMessageHandler
     public int RefreshRequests { get; private set; }
 
     public int RevocationRequests { get; private set; }
+    public bool RevocationUnavailable { get; set; }
 
     public string? LastValidatedClientAuthentication { get; private set; }
 
@@ -141,6 +142,8 @@ internal sealed class OidcTestProvider : HttpMessageHandler
         if (request.Method == HttpMethod.Post && path == "/revoke")
         {
             RevocationRequests++;
+            if (RevocationUnavailable)
+                throw new HttpRequestException("Test provider unavailable");
             return new HttpResponseMessage(HttpStatusCode.OK);
         }
 
