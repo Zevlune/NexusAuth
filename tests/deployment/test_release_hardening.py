@@ -36,6 +36,8 @@ class ReleaseHardeningTests(unittest.TestCase):
         release = WORKFLOW.read_text(encoding='utf-8')
         self.assertIn('uses: ./.github/workflows/pr-ci.yml', release)
         self.assertIn('needs: [validate, checks]', release)
+        self.assertIn('environment: image-release', release)
+        self.assertIn('permissions: {}', release)
         self.assertLess(release.index('      - name: Scan image'), release.index('      - name: Push scanned candidate'))
         self.assertLess(release.index('      - name: Sign image provenance'), release.index('      - name: Verify provenance and promote'))
         self.assertIn("exit-code: '1'", release)

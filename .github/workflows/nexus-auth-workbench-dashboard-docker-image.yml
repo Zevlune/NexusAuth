@@ -20,6 +20,3 @@ jobs:
     with:
       target: dashboard
       tag: ${{ inputs.tag }}
-    secrets:
-      dockerhub_username: ${{ secrets.DOCKERHUB_USERNAME }}
-      dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
