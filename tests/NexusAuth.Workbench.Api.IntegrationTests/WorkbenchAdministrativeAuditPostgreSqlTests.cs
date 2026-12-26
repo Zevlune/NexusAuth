@@ -1,10 +1,22 @@
+using System.Net;
+using System.Reflection;
+using System.Text.Json;
+using Luck.Framework.UnitOfWorks;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.EntityFrameworkCore;
+using NexusAuth.Application.Services.OpenApi;
+using NexusAuth.Application.Services.Scim;
 using NexusAuth.Domain.AggregateRoots.OAuthClients;
+using NexusAuth.Domain.AggregateRoots.Users;
 using NexusAuth.Domain.Entities;
 using NexusAuth.Persistence;
+using NexusAuth.Persistence.Repositories;
 using NexusAuth.Workbench.Api.Audit;
+using NexusAuth.Workbench.Api.Controllers;
 using Npgsql;
 using Xunit;
 
@@ -207,6 +219,122 @@ public sealed class WorkbenchAdministrativeAuditPostgreSqlTests
         Assert.Contains("OAuthClient.RedirectUris +1 -0", update.Summary);
         Assert.Contains("OAuthClient.IsActive True->False", update.Summary);
         Assert.DoesNotContain("fictional", update.Summary);
+    }
+
+    [WorkbenchPostgreSqlFact]
+    public async Task Faulted_request_preserves_committed_disable_but_not_rolled_back_deletion()
+    {
+        await using var db = new Persistence.DbContext(new DbContextOptionsBuilder<Persistence.DbContext>()
+            .UseNpgsql(ConnectionString()).Options);
+        var user = User.Create($"audit-{Guid.NewGuid():N}", "test-fixture", "Test");
+        db.Add(user);
+        await db.SaveChangesAsync();
+        try
+        {
+            await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+            var http = new DefaultHttpContext { RequestServices = services };
+            http.Request.Method = HttpMethods.Delete;
+            http.Request.RouteValues["id"] = user.Id;
+            var action = new ControllerActionDescriptor
+            {
+                ControllerName = "Users",
+                ActionName = nameof(UsersController.Delete),
+                ControllerTypeInfo = typeof(UsersController).GetTypeInfo(),
+                MethodInfo = typeof(UsersController).GetMethod(nameof(UsersController.Delete))!
+            };
+            http.SetEndpoint(new Endpoint(null, new EndpointMetadataCollection(action), "Users.Delete"));
+            var collector = new WorkbenchAuditCollector();
+            var middleware = new WorkbenchAdministrativeAuditMiddleware(async _ =>
+            {
+                user.UpdateScimProfile(user.Username, user.Nickname, false);
+                user.InvalidateTokens(DateTimeOffset.UtcNow);
+                await db.SaveChangesAsync();
+                await using var transaction = await db.Database.BeginTransactionAsync();
+                db.Remove(user);
+                await db.SaveChangesAsync();
+                throw new InvalidOperationException("Injected failure before delete commit");
+            }, NullLogger<WorkbenchAdministrativeAuditMiddleware>.Instance, TimeProvider.System);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                middleware.InvokeAsync(http, new RecordingWorkbenchAuditSink(collector)));
+            var audit = Assert.Single(collector.Snapshot());
+            Assert.Equal("Faulted", audit.AuditOutcome);
+            Assert.Equal(user.Id.ToString("D"), audit.TargetId);
+            Assert.Contains("User.IsActive True->False", audit.Changes);
+            Assert.Contains("User.TokenInvalidBefore changed", audit.Changes);
+            Assert.DoesNotContain("User.Deleted", audit.Changes);
+            Assert.False((await db.Users.AsNoTracking().SingleAsync(u => u.Id == user.Id)).IsActive);
+        }
+        finally
+        {
+            await db.Users.Where(u => u.Id == user.Id).ExecuteDeleteAsync();
+        }
+    }
+
+    [WorkbenchPostgreSqlFact]
+    public async Task Racing_and_repeated_requests_report_only_one_revocation_per_credential()
+    {
+        var options = new DbContextOptionsBuilder<Persistence.DbContext>().UseNpgsql(ConnectionString()).Options;
+        await using var db = new Persistence.DbContext(options);
+        using var fixture = new WorkbenchAdministrationAuthorizationFixture("nexusauth.workbench", services =>
+        {
+            services.AddScoped(_ => new Persistence.DbContext(options));
+            services.AddScoped<IUnitOfWork, TestUnitOfWork>();
+            services.AddScoped<IScimCredentialService>(provider =>
+                new ScimCredentialService(new ScimServicePrincipalCredentialRepository(provider.GetRequiredService<IUnitOfWork>())));
+            services.AddScoped<IOpenApiCredentialService>(provider =>
+                new OpenApiCredentialService(new OpenApiCredentialRepository(provider.GetRequiredService<IUnitOfWork>())));
+        });
+        using var client = fixture.CreateBearerClient(WorkbenchAdministrationAuthorizationFixture.AdministratorId);
+        var scim = ScimServicePrincipalCredential.Create($"audit-{Guid.NewGuid():N}").Entity;
+        var api = OpenApiCredential.Create($"audit-{Guid.NewGuid():N}", OpenApiCredential.TargetTypeApplication).Entity;
+        db.AddRange(scim, api);
+        await db.SaveChangesAsync();
+        try
+        {
+            foreach (var (id, route, action, entity) in new[]
+            {
+                (scim.Id, "scim-credentials", "ScimCredentials.Revoke", nameof(ScimServicePrincipalCredential)),
+                (api.Id, "open-api-credentials", "OpenApiCredentials.Revoke", nameof(OpenApiCredential))
+            })
+            {
+                fixture.AuditLog.Clear();
+                var path = $"/api/{route}/{id}/revoke";
+                var responses = await Task.WhenAll(client.PostAsync(path, null), client.PostAsync(path, null));
+                foreach (var response in responses)
+                {
+                    using (response)
+                        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+                }
+                var audits = fixture.AuditLog.Snapshot();
+                Assert.Equal(2, audits.Count);
+                Assert.All(audits, audit =>
+                {
+                    Assert.Equal(action, audit.AuditAction);
+                    Assert.Equal("Succeeded", audit.AuditOutcome);
+                    Assert.Equal(id.ToString("D"), audit.TargetId);
+                    Assert.Equal(id.ToString("D"), audit.CredentialId);
+                    Assert.DoesNotContain(client.DefaultRequestHeaders.Authorization!.Parameter!, JsonSerializer.Serialize(audit));
+                });
+                Assert.Single(audits, a => a.Changes == $"{entity}.RevokedAndInactive False->True");
+                Assert.Single(audits, a => a.Changes == $"{entity}.RevokedAndInactive True->True");
+                fixture.AuditLog.Clear();
+                using var repeated = await client.PostAsync(path, null);
+                Assert.Equal(HttpStatusCode.NoContent, repeated.StatusCode);
+                Assert.Equal($"{entity}.RevokedAndInactive True->True", Assert.Single(fixture.AuditLog.Snapshot()).Changes);
+            }
+        }
+        finally
+        {
+            await db.ScimServicePrincipalCredentials.Where(c => c.Id == scim.Id).ExecuteDeleteAsync();
+            await db.OpenApiCredentials.Where(c => c.Id == api.Id).ExecuteDeleteAsync();
+        }
+    }
+
+    private sealed class TestUnitOfWork(Persistence.DbContext db) : IUnitOfWork
+    {
+        public ILuckDbContext GetLuckDbContext() => db;
+        public Task<int> CommitAsync(CancellationToken ct = default) => db.SaveChangesAsync(ct);
     }
 
     private static WorkbenchPostgreSqlAdministrativeAuditStore CreateStore()

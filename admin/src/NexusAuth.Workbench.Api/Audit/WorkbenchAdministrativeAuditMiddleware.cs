@@ -4,7 +4,6 @@ using Microsoft.AspNetCore.Mvc.Controllers;
 using NexusAuth.Persistence;
 using NexusAuth.Workbench.Api.Authentication;
 using NexusAuth.Workbench.Api.Authorization;
-using NexusAuth.Workbench.Api.Controllers;
 
 namespace NexusAuth.Workbench.Api.Audit;
 
@@ -105,17 +104,6 @@ public sealed class WorkbenchAdministrativeAuditMiddleware
             };
 
         var succeeded = outcome == "Succeeded";
-        var revocation = (action.ControllerTypeInfo.AsType(), action.MethodInfo.Name, statusCode) switch
-        {
-            (var type, nameof(ScimCredentialsController.Revoke), StatusCodes.Status204NoContent)
-                when type == typeof(ScimCredentialsController) => "ScimServicePrincipalCredential.RevocationConfirmed",
-            (var type, nameof(OpenApiCredentialsController.Revoke), StatusCodes.Status204NoContent)
-                when type == typeof(OpenApiCredentialsController) => "OpenApiCredential.RevocationConfirmed",
-            _ => null,
-        };
-        var confirmedCredentialId = revocation is not null
-            && Guid.TryParse(context.Request.RouteValues.GetValueOrDefault("id")?.ToString(), out var credentialId)
-                ? credentialId : (Guid?)null;
         return new WorkbenchAdministrativeAuditEvent(
             Guid.NewGuid(),
             occurredAt,
@@ -126,10 +114,10 @@ public sealed class WorkbenchAdministrativeAuditMiddleware
             context.Request.Method,
             statusCode,
             ReadGuidRouteValue(context, "id", succeeded ? changes.TargetId : null),
-            ReadGuidRouteValue(context, "credentialId", confirmedCredentialId ?? (succeeded ? changes.CredentialId : null)),
+            ReadGuidRouteValue(context, "credentialId", succeeded ? changes.CredentialId : null),
             action.AttributeRouteInfo?.Template ?? string.Empty,
             context.TraceIdentifier,
-            confirmedCredentialId.HasValue ? revocation! : succeeded ? changes.Summary : string.Empty);
+            succeeded ? changes.Summary : changes.CommittedSummary);
     }
 
     private static string ReadActorId(ClaimsPrincipal user) =>

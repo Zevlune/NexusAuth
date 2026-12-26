@@ -10,6 +10,11 @@ namespace NexusAuth.Persistence;
 
 public class DbContext(DbContextOptions options) : LuckDbContextBase(options)
 {
+    internal event Action<Guid, string>? CredentialRevoked;
+
+    internal void ReportRevocation<T>(Guid id, bool changed) =>
+        CredentialRevoked?.Invoke(id, $"{typeof(T).Name}.RevokedAndInactive {!changed}->True");
+
     public DbSet<User> Users => Set<User>();
 
     public DbSet<UserCredential> UserCredentials => Set<UserCredential>();

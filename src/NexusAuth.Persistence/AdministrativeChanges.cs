@@ -13,6 +13,7 @@ public sealed class AdministrativeChanges : IDisposable
         this.db = db;
         db.SavingChanges += Capture;
         db.SavedChanges += Saved;
+        db.CredentialRevoked += RecordRevocation;
     }
 
     public Guid? TargetId { get; private set; }
@@ -20,11 +21,22 @@ public sealed class AdministrativeChanges : IDisposable
     public string Summary => string.Join(", ", changes.Order(StringComparer.Ordinal));
     public string CommittedSummary => string.Join(", ", committed.Order(StringComparer.Ordinal));
 
+    private void RecordRevocation(Guid id, string detail)
+    {
+        TargetId = CredentialId = id;
+        changes.Add(detail);
+        if (IsAutoCommit)
+            committed.Add(detail);
+    }
+
+    private bool IsAutoCommit =>
+        db.Database.CurrentTransaction is null && System.Transactions.Transaction.Current is null;
+
     private void Saved(object? sender, SavedChangesEventArgs args)
     {
         changes.UnionWith(pending);
         // An explicit transaction can still roll back after SaveChanges returns.
-        if (db.Database.CurrentTransaction is null && System.Transactions.Transaction.Current is null)
+        if (IsAutoCommit)
             committed.UnionWith(pending);
     }
 
@@ -77,5 +89,6 @@ public sealed class AdministrativeChanges : IDisposable
     {
         db.SavingChanges -= Capture;
         db.SavedChanges -= Saved;
+        db.CredentialRevoked -= RecordRevocation;
     }
 }

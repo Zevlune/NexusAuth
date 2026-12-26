@@ -90,32 +90,16 @@ public sealed class WorkbenchAdministrativeAuditTests(
     }
 
     [Theory]
-    [InlineData("scim-credentials", "ScimCredentials.Revoke", "ScimServicePrincipalCredential.RevocationConfirmed")]
-    [InlineData("open-api-credentials", "OpenApiCredentials.Revoke", "OpenApiCredential.RevocationConfirmed")]
-    public async Task Credential_revoke_audits_confirmed_state_and_rejects_missing_credential(
-        string route, string action, string expectedSummary)
+    [InlineData("scim-credentials", "ScimCredentials.Revoke")]
+    [InlineData("open-api-credentials", "OpenApiCredentials.Revoke")]
+    public async Task Credential_revoke_audits_missing_and_denied_requests_without_changes(
+        string route, string action)
     {
         fixture.AuditLog.Clear();
         using var client = fixture.CreateBearerClient(
             WorkbenchAdministrationAuthorizationFixture.AdministratorId);
         var credentialId = WorkbenchAdministrationAuthorizationFixture.TargetUserId;
 
-        using var response = await client.PostAsync($"/api/{route}/{credentialId}/revoke", null);
-
-        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
-        var audit = Assert.Single(fixture.AuditLog.Snapshot(), item => item.AuditAction == action);
-        Assert.Equal("Succeeded", audit.AuditOutcome);
-        Assert.Equal(credentialId.ToString("D"), audit.TargetId);
-        Assert.Equal(credentialId.ToString("D"), audit.CredentialId);
-        Assert.Equal(expectedSummary, audit.Changes);
-        Assert.DoesNotContain(client.DefaultRequestHeaders.Authorization!.Parameter!, JsonSerializer.Serialize(audit));
-
-        fixture.AuditLog.Clear();
-        using var repeated = await client.PostAsync($"/api/{route}/{credentialId}/revoke", null);
-        Assert.Equal(HttpStatusCode.NoContent, repeated.StatusCode);
-        Assert.Equal(expectedSummary, Assert.Single(fixture.AuditLog.Snapshot()).Changes);
-
-        fixture.AuditLog.Clear();
         using var missing = await client.PostAsync($"/api/{route}/{Guid.NewGuid()}/revoke", null);
 
         Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
