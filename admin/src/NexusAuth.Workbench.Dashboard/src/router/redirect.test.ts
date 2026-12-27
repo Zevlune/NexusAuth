@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createMemoryRouter } from 'react-router-dom';
-import { getSafeRedirectPath } from './redirect.ts';
+import { getLoginRequestPath, getSafeRedirectPath } from './redirect.ts';
 
 test('rejects unsafe redirect paths without decoding them a second time', () => {
   const invalid = [null, undefined, '', 'https://attacker.invalid/', '//attacker.invalid/',
@@ -39,4 +39,14 @@ test('the actual router destination remains on the original origin', async () =>
     if (candidate.startsWith('/users/')) assert.equal(`${pathname}${search}${hash}`, candidate);
   }
   router.dispose();
+});
+
+test('login request preserves safe path, query and fragment and omits unsafe targets', () => {
+  const target = '/oauth/client-management?page=2&filter=active#list';
+  const request = new URL(getLoginRequestPath(target), 'https://dashboard.invalid');
+  assert.equal(request.pathname, '/auth/login');
+  assert.equal(request.searchParams.get('returnUrl'), target);
+  for (const value of [null, '', '//attacker.invalid/', '/%255cattacker.invalid/']) {
+    assert.equal(getLoginRequestPath(value), '/auth/login');
+  }
 });

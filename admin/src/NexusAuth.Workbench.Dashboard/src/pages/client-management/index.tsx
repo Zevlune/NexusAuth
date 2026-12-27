@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { AxiosError } from 'axios';
 import {
@@ -31,7 +31,9 @@ import {
 import { deleteClient, getAllClients, getClient, getClients, type Client, type TokenEndpointAuthMethod } from '../../api/client';
 import { getAllApiResources } from '../../api/api-resource';
 import PageActions from '../../components/page-actions';
+import { createLatestRequest } from '../../utils/latest-request';
 import { authMethodOptions } from './client-options';
+import { availablePage } from './paging';
 import './style.less';
 import '../management-card.less';
 
@@ -73,8 +75,10 @@ const ClientManagementPage = () => {
   const [sourceData, setSourceData] = useState<Client[]>([]);
   const [total, setTotal] = useState(0);
   const [resourceNamesById, setResourceNamesById] = useState<Record<string, string>>({});
+  const latestRequest = useRef(createLatestRequest());
 
   const fetchData = useCallback(async () => {
+    const isCurrent = latestRequest.current.start();
     try {
       setLoading(true);
       const sharedFilter: { keyword?: string; isActive?: boolean } = {};
@@ -83,7 +87,13 @@ const ClientManagementPage = () => {
 
       if (appliedFilters.authMethod) {
         const clients = await getAllClients(sharedFilter);
+        if (!isCurrent()) return;
         const filteredClients = clients.filter((client) => client.tokenEndpointAuthMethod === appliedFilters.authMethod);
+        const nextPage = availablePage(current, filteredClients.length, pageSize);
+        if (nextPage !== current) {
+          setCurrent(nextPage);
+          return;
+        }
         const start = (current - 1) * pageSize;
         setSourceData(filteredClients.slice(start, start + pageSize));
         setTotal(filteredClients.length);
@@ -91,17 +101,32 @@ const ClientManagementPage = () => {
       }
 
       const result = await getClients({ ...sharedFilter, page: current, pageSize });
+      if (!isCurrent()) return;
+      const nextPage = availablePage(current, result.total, pageSize);
+      if (nextPage !== current) {
+        setCurrent(nextPage);
+        return;
+      }
       setSourceData(result.items);
       setTotal(result.total);
     } catch (error) {
+      if (!isCurrent()) return;
+      setSourceData([]);
+      setTotal(0);
       console.error('Failed to fetch clients:', error);
       MessagePlugin.error(getRequestErrorMessage(error, '加载客户端失败'));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [appliedFilters, current, pageSize]);
 
-  useEffect(() => { void fetchData(); }, [fetchData]);
+  const latestFetchData = useRef(fetchData);
+  useEffect(() => {
+    latestFetchData.current = fetchData;
+    void fetchData();
+    const tracker = latestRequest.current;
+    return () => tracker.invalidate();
+  }, [fetchData]);
 
   useEffect(() => {
     void getAllApiResources()
@@ -150,7 +175,7 @@ const ClientManagementPage = () => {
     try {
       await deleteClient(client.id);
       MessagePlugin.success('删除成功');
-      await fetchData();
+      await latestFetchData.current();
     } catch (error) {
       console.error('Failed to delete client:', error);
       MessagePlugin.error(getRequestErrorMessage(error, '删除客户端失败'));

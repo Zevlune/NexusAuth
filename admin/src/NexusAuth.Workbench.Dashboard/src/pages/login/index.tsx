@@ -3,7 +3,7 @@ import './style.less';
 import { Alert, Button, Card, MessagePlugin, Tag, Tooltip, Typography } from 'tdesign-react';
 import { MoonIcon, SunnyIcon } from 'tdesign-icons-react';
 import { applyThemeMode, getThemeMode } from '../../theme';
-import { checkAuthenticated, setCachedAuthStatus } from '../../router/auth';
+import { checkAuthenticated, getSafeRedirectPath, setCachedAuthStatus } from '../../router/auth';
 import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
@@ -27,17 +27,17 @@ const Login = () => {
   const [themeMode, setThemeMode] = useState<'light' | 'dark'>(() => getThemeMode());
 
   useEffect(() => {
-    void checkAuthStatus();
-  }, []);
-
-  async function checkAuthStatus() {
-    setCachedAuthStatus(false);
-    const authenticated = await checkAuthenticated();
-    setCachedAuthStatus(authenticated);
-    if (authenticated) {
-      window.location.href = DEFAULT_AUTHENTICATED_ROUTE;
+    async function checkAuthStatus() {
+      setCachedAuthStatus(false);
+      const authenticated = await checkAuthenticated();
+      setCachedAuthStatus(authenticated);
+      if (authenticated) {
+        window.location.href = getSafeRedirectPath(searchParams.get('redirect')) || DEFAULT_AUTHENTICATED_ROUTE;
+      }
     }
-  }
+
+    void checkAuthStatus();
+  }, [searchParams]);
 
   const handleToggleTheme = () => {
     const nextTheme = themeMode === 'light' ? 'dark' : 'light';
@@ -48,7 +48,7 @@ const Login = () => {
   const handleLogin = async () => {
     setLoading(true);
     try {
-      const { authorizeUrl } = await startLogin();
+      const { authorizeUrl } = await startLogin(searchParams.get('redirect'));
       window.location.assign(authorizeUrl);
     } catch (error) {
       console.error('Failed to start login:', error);
