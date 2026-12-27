@@ -340,7 +340,7 @@ Swagger 未显式配置时仅在 `Development` 环境注册；其他环境默认
 2. 用户点击登录，前端请求 `GET /api/auth/login` 并取得 JSON `authorizeUrl`。微软 `AddOpenIdConnect` handler 负责 state、nonce、PKCE、回调处理以及 ID Token 的签名、issuer、audience、时效和 nonce 校验。
 3. Workbench 流程状态默认 10 分钟过期、最多 10,000 个；登录发起端点按客户端 IP 限流。容量或频率超限返回 `429`。使用反向代理时应按下文配置可信转发头，否则多个用户会共享代理 IP 的登录额度。
 4. 启动后台服务预热 Discovery。预热失败只记录日志并按有限延迟重试，不阻塞应用启动；运行时元数据与 JWKS 由标准配置管理器刷新。
-5. Host 回调 `GET /signin-oidc`。OIDC handler 完成标准校验后，API 写入 `.NexusAuth.Workbench` HttpOnly Cookie，并跳转前端 `/auth/callback`。
+5. Host 回调 `GET /signin-oidc`。OIDC handler 完成校验后，API 写入 `.NexusAuth.Workbench` HttpOnly Cookie。若用户从管理子页面进入登录流程，Dashboard 会用 `returnUrl` 传递已校验的站内路径，登录后恢复原页面、查询参数和锚点。没有有效目标时，API 跳转到前端 `/auth/callback`。
 6. Dashboard 之后的管理请求使用 Cookie。未认证返回 `401`，已认证但没有管理访问权限返回 `403`。
 7. Cookie 验证在 access token 接近过期时使用SDK 的 `INexusAuthTokenClient` 刷新，并复检 token 状态；失败则拒绝并清除 Cookie。
 8. 无头 API 客户端改用 `Authorization: Bearer <access_token>`。请求只要出现任意 `Authorization` 头，默认策略就选择 Bearer；头为空、方案错误或 token 无效时不会回退到同请求中的 Cookie。
@@ -505,16 +505,10 @@ Dashboard 的菜单和路由都由 `src/api/auth.ts` 里的菜单定义动态生
 | 应用中心 → 开放 API 凭据 | `/oauth/open-api-credential-management` | `pages/open-api-credential-management` |
 | 应用中心 → 登录记录 | `/oauth/login-audit-management` | `pages/login-audit-management` |
 | 应用中心 → 服务资源 | `/oauth/api-resource-management` | `pages/api-resource-management` |
-| 智 V V | `/ai-agent` | `pages/ai-agent` |
-| 验证配置 → 字段取值配置 | `/field-value-mapping-config` | `pages/field-value-mapping-config` |
-| 验证配置 → 产品配置 | `/product-config` | `pages/product-config` |
-| 验证配置 → saleRefId 映射配置 | `/sale-ref-id-mapping-config` | `pages/sale-ref-id-mapping-config` |
-| 验证配置 → 公司主体映射配置 | `/company-subject-mapping-config` | 菜单项存在，但 `pages/` 下没有对应组件，打开会落到错误页 |
-| 验证配置 → 字典配置 | `/dictionary-config` | `pages/dictionary-config` |
 
 还有两个不显示在菜单但在路由表里的地址：新增应用 `/oauth/client-management/create`、编辑应用 `/oauth/client-management/edit/:id`。兼容地址 `/oauth/user-management` 指向同一用户页。
 
-“智 V V”和“验证配置”下的页面属于当前仓库的扩展或占位模块，不是 NexusAuth 通用 OAuth 管理能力，遇到报错时先确认对应后端是否提供。菜单基于单页应用路由，刷新由 Nginx/`index.html` 回退承接。
+菜单基于单页应用路由，刷新由 Nginx/`index.html` 回退承接。
 
 ## 9. 管理对象与操作步骤
 
@@ -557,8 +551,8 @@ Dashboard 的菜单和路由都由 `src/api/auth.ts` 里的菜单定义动态生
 
 入口：“应用中心 → 服务资源”（`/oauth/api-resource-management`）。
 
-- **新增资源**：填服务唯一标识（Name）、显示名称、Audience、状态、描述。
-- **编辑/启停**：`PUT /api/api-resources/{id}`、`PATCH /api/api-resources/{id}/status`。Audience 创建后不可修改。
+- **新增资源**时填写服务唯一标识（Name）、显示名称、Audience、状态和描述。Audience 必须是单个 OAuth scope，例如 `orders.read` 或 `https://api.example.test/orders`。不得包含空格、非 ASCII 字符、双引号或反斜杠，也不能使用 OIDC 保留的 scope。
+- 使用 `PUT /api/api-resources/{id}` 编辑资源，使用 `PATCH /api/api-resources/{id}/status` 启停资源。Audience 创建后不可修改。历史数据中格式不合规的 Audience 仍可保留，资源可编辑、停用或解除关联，但不能分配给新应用。需要替换时，新建合规资源再调整应用关联。
 - **删除**：`DELETE /api/api-resources/{id}`。同一事务会移除所有客户端上的对应 scope 和资源关联，并撤销 scope 精确包含该 audience 的 refresh token、授权码、设备授权与 consent grant；之后以相同 audience 重建资源不会恢复旧授权。包含该 audience 的整条 consent grant 会被删除，标准 OIDC scope 不受影响。
 - 在应用管理里把资源关联给客户端后，签发 token 的 `aud` 才会使用该资源的 Audience。Workbench 自身的资源由 Bootstrap 自动维护，在管理 API 中只读；更换其 audience 需要单独的数据迁移。
 
