@@ -55,6 +55,9 @@ public sealed class ScimAuthorizeAttribute(string requiredScope)
                 : authentication.Result;
             var forbidden = result == ScimCredentialValidationResult.InsufficientScope;
             var statusCode = forbidden ? StatusCodes.Status403Forbidden : StatusCodes.Status401Unauthorized;
+            if (requiredScope == "scim:write")
+                await ScimWriteAuditAttribute.WriteAsync(context, statusCode,
+                    forbidden ? authentication.DeniedCredentialId : null, string.Empty);
             context.HttpContext.Response.Headers.WWWAuthenticate = forbidden
                 ? $"Bearer error=\"insufficient_scope\", scope=\"{requiredScope}\""
                 : hasBearer ? "Bearer error=\"invalid_token\"" : "Bearer";

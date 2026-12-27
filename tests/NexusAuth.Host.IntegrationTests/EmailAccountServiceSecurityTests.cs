@@ -391,6 +391,86 @@ public sealed class EmailAccountServiceSecurityTests
             column => column == "email_verified_at");
     }
 
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    public async Task Legacy_mailboxes_require_review_and_rebinding_before_login_or_reset(bool _)
+    {
+        await using var db = CreatePostgreSqlContext();
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !Directory.Exists(Path.Combine(root.FullName, "database", "operations")))
+            root = root.Parent;
+        var operations = Path.Combine(root!.FullName, "database", "operations");
+        var inventory = await File.ReadAllTextAsync(Path.Combine(operations, "legacy_email_inventory.sql"));
+        var detach = await File.ReadAllTextAsync(Path.Combine(operations, "legacy_email_detach.sql"));
+        User Account(bool mailbox = true)
+        {
+            var name = $"legacy-{Guid.NewGuid():N}";
+            return User.Create(name, Fixture.CurrentPassword, "Test", mailbox ? $"{name}@example.test" : null);
+        }
+
+        var old = Account();
+        var unknown = Account();
+        var verified = Account();
+        var empty = Account(false);
+        var addresses = new[] { old.Email!, unknown.Email! };
+        db.AddRange(old, unknown, verified, empty);
+        await db.SaveChangesAsync();
+        await db.Database.ExecuteSqlRawAsync(
+            "SELECT set_config('nexusauth.email_cutoff', clock_timestamp()::text, true)");
+        await db.Database.ExecuteSqlRawAsync(inventory);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE legacy_email_review SET source = 'self_registration'
+                WHERE user_id IN ({old.Id}, {verified.Id});
+            UPDATE legacy_email_review SET ownership_verified = true WHERE user_id = {verified.Id};
+            UPDATE legacy_email_review SET approved_for_detach = true WHERE user_id IN ({old.Id}, {unknown.Id});
+            """);
+        await db.Entry(old).ReloadAsync();
+        Assert.Equal(addresses[0], old.Email);
+        var recent = Account();
+        var recentAddress = recent.Email;
+        db.Add(recent);
+        await db.SaveChangesAsync();
+        await db.Database.ExecuteSqlRawAsync(detach);
+        for (var i = 0; i < addresses.Length; i++)
+        {
+            var address = addresses[i];
+            var user = i == 0 ? old : unknown;
+            await db.Entry(user).ReloadAsync();
+            Assert.Null(user.Email);
+            Assert.NotNull(user.TokenInvalidBefore);
+            var fixture = new Fixture(account: user);
+            await fixture.Service.SendPublicAsync(address, "login", default);
+            await fixture.Service.SendPublicAsync(address, "reset-password", default);
+            Assert.Empty(fixture.Sender.Messages);
+            Assert.Null(await fixture.Service.AuthenticateAsync(address, "wrong", default));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                fixture.Service.ResetPasswordAsync(address, "wrong", "ChangedPassword!73", null, default));
+            await fixture.Service.SendVerificationAsync(user.Id, address, Fixture.CurrentPassword, null, default);
+            await fixture.Service.VerifyEmailAsync(user.Id, address, fixture.Sender.LastCode, default);
+            await db.SaveChangesAsync();
+            await db.Database.ExecuteSqlRawAsync(detach);
+            await db.Entry(user).ReloadAsync();
+            Assert.Equal(address, user.Email);
+            fixture.Clock.Advance(TimeSpan.FromMinutes(1));
+            await fixture.Service.SendPublicAsync(address, "login", default);
+            Assert.Same(user, await fixture.Service.AuthenticateAsync(address, fixture.Sender.LastCode, default));
+            fixture.Clock.Advance(TimeSpan.FromMinutes(1));
+            await fixture.Service.SendPublicAsync(address, "reset-password", default);
+            await fixture.Service.ResetPasswordAsync(address, fixture.Sender.LastCode, "ChangedPassword!73", null, default);
+            Assert.False(user.VerifyPassword(Fixture.CurrentPassword));
+        }
+        var verifiedAddress = verified.Email;
+        foreach (var account in new[] { empty, verified, recent })
+            await db.Entry(account).ReloadAsync();
+        Assert.Null(empty.Email);
+        Assert.Equal(verifiedAddress, verified.Email);
+        Assert.Equal(recentAddress, recent.Email);
+        var trusted = new Fixture(account: verified);
+        await trusted.Service.SendPublicAsync(verified.Email!, "login", default);
+        Assert.Same(verified, await trusted.Service.AuthenticateAsync(verified.Email!, trusted.Sender.LastCode, default));
+    }
+
     private sealed class Fixture
     {
         public const string CurrentPassword = "CurrentPassword!42";
@@ -403,10 +483,10 @@ public sealed class EmailAccountServiceSecurityTests
         private readonly ISsoSessionService sessions;
         private readonly bool userExists;
 
-        public Fixture(bool hasEmail = true, bool active = true, bool totpEnabled = false, bool totpValid = true, bool userExists = true, bool provisioned = false)
+        public Fixture(bool hasEmail = true, bool active = true, bool totpEnabled = false, bool totpValid = true, bool userExists = true, bool provisioned = false, User? account = null)
         {
             this.userExists = userExists;
-            User = User.Create("alice", CurrentPassword, "Alice", hasEmail ? "user@example.test" : null,
+            User = account ?? User.Create("alice", CurrentPassword, "Alice", hasEmail ? "user@example.test" : null,
                 provisionedByCredentialId: provisioned ? Guid.NewGuid() : null);
             if (!active) User.UpdateScimProfile("alice", "Alice", false, email: User.Email);
             TotpValid = totpValid;

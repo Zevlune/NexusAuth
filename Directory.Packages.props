@@ -9,6 +9,8 @@
     <ItemGroup>
         <!-- MailKit/MimeKit 4.18.0 传递依赖 10.0.0，受 CVE-2026-84008 / CVE-2026-70162 影响，10.0.13 起修复。 -->
         <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="10.0.13" />
+        <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
+        <PackageVersion Include="System.Formats.Cbor" Version="9.0.24" />
     </ItemGroup>
 
     <ItemGroup>

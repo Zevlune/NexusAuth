@@ -75,13 +75,18 @@ public class ScimServicePrincipalCredentialRepository(IUnitOfWork unitOfWork)
     public async Task<bool> RevokeAsync(Guid id, DateTimeOffset now, CancellationToken ct = default)
     {
         DateTimeOffset? revokedAt = now.ToUniversalTime();
-        var affected = await _dbContext.Set<ScimServicePrincipalCredential>()
-            .Where(credential => credential.Id == id)
+        var credentials = _dbContext.Set<ScimServicePrincipalCredential>().Where(credential => credential.Id == id);
+        var affected = await credentials
+            .Where(credential => credential.IsActive || credential.RevokedAt == null)
             .ExecuteUpdateAsync(
                 setters => setters
                     .SetProperty(credential => credential.IsActive, false)
                     .SetProperty(credential => credential.RevokedAt, credential => credential.RevokedAt ?? revokedAt),
                 ct);
-        return affected == 1;
+        if (affected == 0 && !await credentials.AnyAsync(c => !c.IsActive && c.RevokedAt != null, ct))
+            return false;
+        if (_dbContext is DbContext db)
+            db.ReportRevocation<ScimServicePrincipalCredential>(id, affected == 1);
+        return true;
     }
 }

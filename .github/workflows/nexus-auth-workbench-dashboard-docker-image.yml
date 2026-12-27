@@ -5,51 +5,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Docker image tag (for example, 1.0.8 or latest)'
+        description: 'New immutable version tag (for example, 1.0.8)'
         required: true
         type: string
 
 permissions:
   contents: read
-
-env:
-  DOCKER_IMAGE: 18790997531/nexusauth-workbench-dashboard
+  id-token: write
+  attestations: write
 
 jobs:
-  build-and-push:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Validate image tag
-        shell: bash
-        env:
-          IMAGE_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
-            echo '::error::Invalid Docker tag. Use 1-128 letters, digits, underscores, dots or hyphens; start with a letter, digit or underscore.'
-            exit 1
-          fi
-
-      - name: Checkout source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      # Configure these credentials in the repository's GitHub Actions secrets.
-      - name: Log in to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Build and push NexusAuth Workbench Dashboard image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          file: admin/src/NexusAuth.Workbench.Dashboard/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ env.DOCKER_IMAGE }}:${{ inputs.tag }}
-          cache-from: type=gha,scope=nexusauth-workbench-dashboard
-          cache-to: type=gha,scope=nexusauth-workbench-dashboard,mode=max
+  release:
+    uses: ./.github/workflows/nexus-auth-release.yml
+    with:
+      target: dashboard
+      tag: ${{ inputs.tag }}

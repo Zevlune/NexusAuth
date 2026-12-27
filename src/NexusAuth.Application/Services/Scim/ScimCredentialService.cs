@@ -19,7 +19,8 @@ public class ScimCredentialService(IScimServicePrincipalCredentialRepository cre
         if (credential is null || !credential.CanAuthenticate(now))
             return new ScimCredentialAuthorization(ScimCredentialValidationResult.InvalidToken);
         if (!credential.Scopes.Contains(requiredScope, StringComparer.Ordinal))
-            return new ScimCredentialAuthorization(ScimCredentialValidationResult.InsufficientScope);
+            return new ScimCredentialAuthorization(ScimCredentialValidationResult.InsufficientScope)
+                { DeniedCredentialId = credential.Id };
         await credentialRepository.RecordUseAsync(credential.Id, now, ct);
         return new ScimCredentialAuthorization(ScimCredentialValidationResult.Granted, credential.Id);
     }

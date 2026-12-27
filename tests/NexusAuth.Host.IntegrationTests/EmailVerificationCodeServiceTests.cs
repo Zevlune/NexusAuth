@@ -342,6 +342,23 @@ public sealed class EmailVerificationCodeServiceTests
         Assert.Equal(15, results.Count(result => !result));
     }
 
+    [Fact]
+    public async Task Unavailable_shared_store_prevents_sending_or_accepting_codes()
+    {
+        var sender = new RecordingSender();
+        await using var provider = new ServiceCollection()
+            .AddSingleton<EmailSendRateLimiter>()
+            .AddSingleton<IEmailSender>(sender)
+            .AddScoped<IEmailVerificationCodeStore>(_ => throw new IOException("Storage unavailable"))
+            .AddSingleton<TimeProvider>(new ManualTimeProvider())
+            .BuildServiceProvider();
+        var service = CreateService(provider, Options.Create(new SmtpOptions { Enabled = true }));
+        await Assert.ThrowsAsync<IOException>(() => service.SendAsync("user@example.test", "login", "signin"));
+        Assert.Empty(sender.Messages);
+        await Assert.ThrowsAsync<IOException>(() =>
+            service.TryConsumeAsync("user@example.test", "login", "signin", "invalid"));
+    }
+
     private static Fixture CreateFixture(bool enabled = true, int cooldownSeconds = 60, int lifetimeMinutes = 5)
     {
         var services = new ServiceCollection();

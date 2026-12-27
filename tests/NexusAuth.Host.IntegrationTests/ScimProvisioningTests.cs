@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Luck.DDD.Domain.Repositories;
+using Luck.Framework.UnitOfWorks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -19,6 +20,8 @@ using NexusAuth.Application.Services.Sessions;
 using NexusAuth.Domain.AggregateRoots.Users;
 using NexusAuth.Domain.Entities;
 using NexusAuth.Domain.Repositories;
+using NexusAuth.Persistence.Repositories;
+using Npgsql;
 using Xunit;
 
 namespace NexusAuth.Host.IntegrationTests;
@@ -68,6 +71,10 @@ public sealed class ScimProvisioningTests : IClassFixture<ScimProvisioningFactor
         using var document = await AssertScimResponseAsync(response, "urn:ietf:params:scim:api:messages:2.0:Error");
         Assert.Equal("forbidden", document.RootElement.GetProperty("scimType").GetString());
         Assert.Empty(factory.Users.Users);
+        var audit = Assert.Single(factory.Audit.Messages);
+        Assert.Contains(TestScimCredentialService.ReadOnlyCredentialId.ToString(), audit);
+        Assert.Contains("403", audit);
+        Assert.DoesNotContain(ReadOnlyToken, audit);
     }
 
     [Fact]
@@ -259,6 +266,121 @@ public sealed class ScimProvisioningTests : IClassFixture<ScimProvisioningFactor
         using var document = await AssertScimResponseAsync(response, "urn:ietf:params:scim:api:messages:2.0:Error");
         Assert.Contains("ETag", document.RootElement.GetProperty("detail").GetString());
         Assert.True(Assert.Single(factory.Users.Users).IsActive);
+    }
+
+    private static string AuditConnection()
+    {
+        var connection = Environment.GetEnvironmentVariable(PostgreSqlTimestampTests.ConnectionVariable)!;
+        var settings = new NpgsqlConnectionStringBuilder(connection);
+        Assert.True(settings.Host is "localhost" or "127.0.0.1"
+            && settings.Database!.EndsWith("_utc_regression", StringComparison.Ordinal));
+        return connection;
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    public async Task Scim_write_persists_the_acting_credential_and_created_user(bool _)
+    {
+        var connection = AuditConnection();
+        using var app = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.AddScoped(_ => new Persistence.DbContext(new DbContextOptionsBuilder<Persistence.DbContext>()
+                .UseNpgsql(connection).Options));
+        }));
+        using var client = app.CreateClient();
+        UseBearer(client, ReadWriteToken);
+        using var response = await PostUserAsync(client, "test-audit", "audit-external");
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        using var created = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        await using var db = new NpgsqlConnection(connection);
+        await db.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            DELETE FROM nexusauth.administrative_audit_logs
+            WHERE target_id = @target AND authentication = 'SCIM'
+            RETURNING credential_id, audit_action, audit_outcome, changes
+            """, db);
+        command.Parameters.AddWithValue("target", created.RootElement.GetProperty("id").GetGuid());
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal(TestScimCredentialService.ReadWriteCredentialId, reader.GetGuid(0));
+        Assert.Equal("Scim.CreateUser", reader.GetString(1));
+        Assert.Equal("Succeeded", reader.GetString(2));
+        Assert.DoesNotContain("test-audit", reader.GetString(3));
+        Assert.False(await reader.ReadAsync());
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(401)]
+    [InlineData(403)]
+    [InlineData(412)]
+    public async Task Scim_delete_audits_denials_and_only_the_changes_saved_before_a_failure(int status)
+    {
+        var options = new DbContextOptionsBuilder<Persistence.DbContext>().UseNpgsql(AuditConnection()).Options;
+        await using var db = new Persistence.DbContext(options);
+        var credential = ScimServicePrincipalCredential.Create($"audit-{Guid.NewGuid():N}").Entity;
+        var user = User.Create($"audit-{Guid.NewGuid():N}", "test-fixture", "Test",
+            provisionedByCredentialId: credential.Id);
+        db.Add(credential);
+        db.Add(user);
+        await db.SaveChangesAsync();
+        try
+        {
+            using var app = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            {
+                services.AddScoped(_ => new Persistence.DbContext(options));
+                services.AddScoped<IUserRepository>(provider =>
+                    new UserRepository(new TestUnitOfWork(provider.GetRequiredService<Persistence.DbContext>())));
+                if (status == 412)
+                {
+                    services.AddSingleton(HardeningProxy.Create<IScimCredentialService>((_, _) =>
+                        new ScimCredentialAuthorization(ScimCredentialValidationResult.Granted, credential.Id)));
+                    services.AddSingleton(HardeningProxy.Create<ISsoSessionService>((_, _) =>
+                        throw new DbUpdateConcurrencyException("Injected failure after account disable")));
+                }
+            }));
+            using var client = app.CreateClient();
+            if (status != 401)
+                UseBearer(client, status == 403 ? ReadOnlyToken : ReadWriteToken);
+            using var response = await client.DeleteAsync($"/scim/v2/Users/{user.Id}");
+            Assert.Equal(status, (int)response.StatusCode);
+            await db.Entry(user).ReloadAsync();
+            Assert.Equal(status != 412, user.IsActive);
+            await using var connection = new NpgsqlConnection(AuditConnection());
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT credential_id, audit_outcome, changes FROM nexusauth.administrative_audit_logs
+                WHERE target_id = @id AND audit_action = 'Scim.DeleteUser'
+                """, connection);
+            command.Parameters.AddWithValue("id", user.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            if (status == 401)
+                Assert.True(reader.IsDBNull(0));
+            else
+                Assert.Equal(status == 403 ? TestScimCredentialService.ReadOnlyCredentialId : credential.Id, reader.GetGuid(0));
+            Assert.Equal(status == 412 ? "Failed" : "Denied", reader.GetString(1));
+            var summary = reader.GetString(2);
+            if (status == 412)
+            {
+                Assert.Contains("User.IsActive True->False", summary);
+                Assert.DoesNotContain("User.Deleted", summary);
+            }
+            else
+                Assert.Empty(summary);
+            Assert.False(await reader.ReadAsync());
+        }
+        finally
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM nexusauth.administrative_audit_logs WHERE target_id = {user.Id}");
+            await db.Users.Where(u => u.Id == user.Id).ExecuteDeleteAsync();
+            await db.ScimServicePrincipalCredentials.Where(c => c.Id == credential.Id).ExecuteDeleteAsync();
+        }
+    }
+
+    private sealed class TestUnitOfWork(Persistence.DbContext context) : IUnitOfWork
+    {
+        public ILuckDbContext GetLuckDbContext() => context;
+        public Task<int> CommitAsync(CancellationToken ct = default) => context.SaveChangesAsync(ct);
     }
 
     private static async Task<HttpResponseMessage> PostUserAsync(HttpClient client, string userName, string externalId, string? email = null)
@@ -513,7 +635,8 @@ public sealed class TestScimCredentialService : IScimCredentialService
                 ScimCredentialValidationResult.Granted, SecondReadWriteCredentialId),
             "integration-read-only-token" => requiredScope == "scim:read"
                 ? new ScimCredentialAuthorization(ScimCredentialValidationResult.Granted, ReadOnlyCredentialId)
-                : new ScimCredentialAuthorization(ScimCredentialValidationResult.InsufficientScope),
+                : new ScimCredentialAuthorization(ScimCredentialValidationResult.InsufficientScope)
+                    { DeniedCredentialId = ReadOnlyCredentialId },
             _ => new ScimCredentialAuthorization(ScimCredentialValidationResult.InvalidToken),
         });
 

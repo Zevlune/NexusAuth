@@ -3,6 +3,7 @@ name: PR CI
 on:
   pull_request:
   merge_group:
+  workflow_call:
 
 permissions:
   contents: read
@@ -18,7 +19,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
         env:
           POSTGRES_DB: nexusauth_ci_utc_regression
           POSTGRES_USER: nexusauth_ci
@@ -31,7 +32,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       redis:
-        image: redis:7-alpine
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports:
           - 6379
         options: >-
@@ -108,6 +109,27 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -B -m unittest discover -s tests/deployment
+
+  backend-images:
+    name: Docker / backend runtime
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build pinned images and check the installed runtime
+        shell: bash
+        run: |
+          for file in src/NexusAuth.Host/Dockerfile admin/src/NexusAuth.Workbench.Api/Dockerfile; do
+            docker build -f "$file" -t nexusauth:ci .
+            expected=$(sed -n 's|^FROM mcr.microsoft.com/dotnet/aspnet:\([^@]*\)@sha256:.*|\1|p' "$file")
+            test -n "$expected"
+            runtimes=$(docker run --rm --network none --entrypoint dotnet nexusauth:ci --list-runtimes)
+            grep -F "Microsoft.NETCore.App $expected " <<< "$runtimes"
+            grep -F "Microsoft.AspNetCore.App $expected " <<< "$runtimes"
+          done
 
   dotnet-demo:
     name: .NET / demo/Demo.sln
