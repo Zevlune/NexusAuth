@@ -536,7 +536,7 @@ Host 不提供客户端、API 资源或 SCIM/Open API 凭证管理端点。业�
 | `LoginPage:MarketingHeading` / `MarketingDescription` | 基础 JSON 中的中文说明 | 登录页宣传标题和描述 |
 | `LoginPage:LoginTitle` / `LoginSubtitle` | 基础 JSON 中的英文文案 | 登录表单标题和说明 |
 | `Logging:LogLevel` | `Default=Information` | ASP.NET Core 日志配置 |
-| `LuckLogging` | 文件日志及级别覆盖 | Host 使用 `Luck.Logging.Serilog`；文件参数见下方 |
+| `LuckLogging` | 文件日志及级别覆盖 | `Enabled` 默认为 `true`。隔离测试宿主设为 `false` 时使用 ASP.NET Core 默认日志，不打开滚动日志文件。 |
 | `Scim:Enabled` | `true` | 关闭后不注册 SCIM 控制器，相关接口返回 404 |
 | `Swagger:Enabled` | 未设置时跟随环境 | Development 开启，其他环境关闭；显式 `true` / `false` 优先 |
 

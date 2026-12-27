@@ -50,6 +50,8 @@ public class SyntheticHostWebApplicationFactory : WebApplicationFactory<AppWebMo
         var connectionStrings = settings["ConnectionStrings"] as JsonObject ?? new JsonObject();
         connectionStrings["Default"] = connectionString;
         settings["ConnectionStrings"] = connectionStrings;
+        // Concurrent test hosts cannot own Serilog's process-wide rolling file logger.
+        settings["LuckLogging"] = new JsonObject { ["Enabled"] = false };
 
         File.WriteAllText(
             Path.Combine(contentRoot, fileName),
