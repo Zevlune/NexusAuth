@@ -60,11 +60,10 @@ public class ApiResource : AggregateRootWithIdentity<Guid>
         string? description = null,
         bool? isActive = null)
     {
-        if (!string.IsNullOrWhiteSpace(audience))
+        if (!string.IsNullOrWhiteSpace(audience) && !string.Equals(audience, Audience, StringComparison.Ordinal))
         {
             ValidateAudience(audience);
-            if (!string.Equals(audience, Audience, StringComparison.Ordinal))
-                throw new InvalidOperationException("API resource audience cannot be changed after creation.");
+            throw new InvalidOperationException("API resource audience cannot be changed after creation.");
         }
 
         if (!string.IsNullOrWhiteSpace(displayName))
@@ -99,6 +98,8 @@ public class ApiResource : AggregateRootWithIdentity<Guid>
     private static void ValidateAudience(string audience)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(audience);
+        if (!OAuthScopeSyntax.IsValidToken(audience))
+            throw new ArgumentException("Audience must be a single valid OAuth scope token.", nameof(audience));
         if (OidcScopes.IsStandard(audience))
             throw new ArgumentException($"Audience '{audience}' is reserved for a standard OIDC scope.", nameof(audience));
     }

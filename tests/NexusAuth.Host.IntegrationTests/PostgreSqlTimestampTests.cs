@@ -22,6 +22,41 @@ public sealed class PostgreSqlTimestampTests
 
     [PostgreSqlTheory]
     [Trait("Category", "PostgreSql")]
+    [InlineData(10)]
+    public async Task Equal_timestamps_keep_user_and_audit_pages_stable_and_complete(int pageSize)
+    {
+        await using var context = CreateContext();
+        await using var transaction = await context.Database.BeginTransactionAsync();
+        var key = $"paging-{Guid.NewGuid():N}";
+        await context.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO nexusauth.users (id, username, password_hash, nickname, created_at, updated_at)
+            SELECT gen_random_uuid(), {key} || i, 'unused', 'Paging', now(), now() FROM generate_series(1, 60) i;
+            INSERT INTO nexusauth.login_audit_logs (id, username, is_successful, occurred_at)
+            SELECT gen_random_uuid(), {key} || i, true, now() FROM generate_series(1, 60) i;
+            """);
+        var unit = new TestUnitOfWork(context);
+        var users = new UserRepository(unit);
+        var logs = new LoginAuditLogRepository(unit);
+        var userIds = new List<Guid>();
+        var logIds = new List<Guid>();
+        for (var page = 1; page <= 60 / pageSize; page++)
+        {
+            var userPage = await users.GetAdminPagedAsync(key, null, page, pageSize);
+            var logPage = await logs.GetPagedAsync(key, null, null, page, pageSize);
+            Assert.Equal(60, userPage.Total);
+            Assert.Equal(60, logPage.Total);
+            userIds.AddRange(userPage.Items.Select(user => user.Id));
+            logIds.AddRange(logPage.Items.Select(log => log.Id));
+        }
+
+        Assert.Equal(60, userIds.Distinct().Count());
+        Assert.Equal(60, logIds.Distinct().Count());
+        Assert.Equal(userIds, (await users.GetAdminPagedAsync(key, null, 1, 60)).Items.Select(user => user.Id));
+        Assert.Equal(logIds, (await logs.GetPagedAsync(key, null, null, 1, 60)).Items.Select(log => log.Id));
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
     [InlineData(8)]
     [InlineData(-5)]
     public async Task Credential_create_update_and_query_accept_non_utc_expiry(int offsetHours)

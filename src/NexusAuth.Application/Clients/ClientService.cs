@@ -434,22 +434,22 @@ public class ClientService(
         var tokenEndpointAuthMethod = ResolveCredentialAuthMethod(client, request.TokenEndpointAuthMethod);
         EnsureSharedSecretCapacity(client, tokenEndpointAuthMethod);
         var generatedCredential = GenerateCredential(client.Id, tokenEndpointAuthMethod, request.AutoGenerateJwks, request.Description);
-        if (generatedCredential.Secret is not null)
+        return await clientRepository.ExecuteInTransactionAsync(async transactionCt =>
         {
-            await clientSecretRepository.AddAsync(generatedCredential.Secret, ct);
-        }
-        else if (!string.IsNullOrWhiteSpace(generatedCredential.Jwks))
-        {
-            client.SetJwks(generatedCredential.Jwks);
-            await clientRepository.UpdateAsync(client, ct);
-        }
+            if (generatedCredential.Secret is not null)
+            {
+                await clientSecretRepository.AddAsync(generatedCredential.Secret, transactionCt);
+            }
+            else if (!string.IsNullOrWhiteSpace(generatedCredential.Jwks))
+            {
+                client.SetJwks(generatedCredential.Jwks);
+                await clientRepository.UpdateAsync(client, transactionCt);
+            }
 
-        client = await clientRepository.GetByIdAsync(id, ct)
-            ?? throw new KeyNotFoundException($"Client with id {id} not found.");
-
-        return new ClientMutationResultDto(
-            await MapClientAsync(client, ct),
-            generatedCredential.Dto);
+            var updated = await GetByIdAsync(id, transactionCt)
+                ?? throw new KeyNotFoundException($"Client with id {id} not found.");
+            return new ClientMutationResultDto(updated, generatedCredential.Dto);
+        }, ct);
     }
 
     public async Task<ClientMutationResultDto> ResetCredentialAsync(Guid id, GenerateClientCredentialRequest request, CancellationToken ct = default)
@@ -462,31 +462,30 @@ public class ClientService(
         if (string.Equals(tokenEndpointAuthMethod, OAuthClientAuthenticationMethods.PrivateKeyJwt, StringComparison.Ordinal))
             throw new WorkbenchBusinessConflictException("private_key_jwt does not use shared secret reset. Update the registered JWKS instead.");
 
-        foreach (var secret in client.ClientSecrets.Where(secret => secret.IsActive && string.Equals(secret.Type, OAuthClientSecret.TypeSharedSecret, StringComparison.Ordinal)))
-        {
-            secret.Disable();
-        }
-
         var generatedCredential = GenerateCredential(client.Id, tokenEndpointAuthMethod, request.AutoGenerateJwks, request.Description);
         if (generatedCredential.Secret is null)
             throw new InvalidOperationException("Shared secret generation failed.");
 
-        await clientSecretRepository.AddAsync(generatedCredential.Secret, ct);
+        var result = await clientRepository.ExecuteInTransactionAsync(async transactionCt =>
+        {
+            foreach (var secret in client.ClientSecrets.Where(secret => secret.IsActive && secret.Type == OAuthClientSecret.TypeSharedSecret))
+                secret.Disable();
 
-        // 中文注释：重置凭据通常意味着旧凭据可能泄露，已签发的 access token 和 refresh token 一并撤销。
-        client.InvalidateAccessTokens(DateTimeOffset.UtcNow);
-        await clientRepository.UpdateAsync(client, ct);
-        await refreshTokenRepository.RevokeAllForClientAsync(client.ClientId, ct);
+            await clientSecretRepository.AddAsync(generatedCredential.Secret, transactionCt);
+
+            // 重置凭据时一并撤销已签发的 access token 和 refresh token。
+            client.InvalidateAccessTokens(DateTimeOffset.UtcNow);
+            await clientRepository.UpdateAsync(client, transactionCt);
+            await refreshTokenRepository.RevokeAllForClientAsync(client.ClientId, transactionCt);
+
+            var updated = await GetByIdAsync(id, transactionCt)
+                ?? throw new KeyNotFoundException($"Client with id {id} not found.");
+            return new ClientMutationResultDto(updated, generatedCredential.Dto);
+        }, ct);
         logger.LogLuckInformation(
             "Client credential reset; access and refresh tokens revoked. ClientId={ClientId} Outcome={Outcome}",
             [client.ClientId, "ClientTokensRevoked"]);
-
-        client = await clientRepository.GetByIdAsync(id, ct)
-            ?? throw new KeyNotFoundException($"Client with id {id} not found.");
-
-        return new ClientMutationResultDto(
-            await MapClientAsync(client, ct),
-            generatedCredential.Dto);
+        return result;
     }
 
     public async Task DeleteAsync(Guid id, CancellationToken ct = default)

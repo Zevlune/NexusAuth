@@ -58,6 +58,8 @@ public class ClientApiResourceRepository(IUnitOfWork unitOfWork) : IClientApiRes
             var resource = await _dbContext.Set<ApiResource>()
                 .FirstOrDefaultAsync(value => value.Id == association.ApiResourceId, ct)
                 ?? throw new KeyNotFoundException($"Api resource with id {association.ApiResourceId} not found.");
+            if (!OAuthScopeSyntax.IsValidToken(resource.Audience))
+                throw new ArgumentException("The resource audience must be a single valid OAuth scope token.", nameof(association));
             var exists = await _dbContext.Set<ClientApiResource>()
                 .AnyAsync(value => value.ClientId == association.ClientId && value.ApiResourceId == association.ApiResourceId, ct);
             var scopeExists = client.AllowedScopes.Contains(resource.Audience, StringComparer.Ordinal);

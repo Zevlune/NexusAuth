@@ -399,6 +399,29 @@ public sealed class ResourceLifecyclePostgreSqlTests
 
     [PostgreSqlTheory]
     [Trait("Category", "PostgreSql")]
+    [InlineData("orders read")]
+    [InlineData("订单.read")]
+    public async Task Legacy_invalid_audiences_allow_metadata_edits_but_not_new_assignments(string audience)
+    {
+        await using var context = CreateContext();
+        await using var transaction = await context.Database.BeginTransactionAsync();
+        var key = $"legacy-{Guid.NewGuid():N}";
+        var resource = await CreateLegacyResourceAsync(context, key, $"{key}.{audience}");
+        resource.Update(displayName: "Archived resource", audience: resource.Audience, isActive: false);
+        var client = OAuthClient.Create(key, "Client");
+        context.Add(client);
+        await context.SaveChangesAsync();
+
+        var links = new ClientApiResourceRepository(new TestUnitOfWork(context));
+        await Assert.ThrowsAsync<ArgumentException>(() => links.AddAsync(ClientApiResource.Create(client.Id, resource.Id)));
+        context.ChangeTracker.Clear();
+        Assert.False(await context.ClientApiResources.AnyAsync(link => link.ClientId == client.Id));
+        Assert.Equal("Archived resource", (await context.ApiResources.SingleAsync(r => r.Id == resource.Id)).DisplayName);
+        Assert.DoesNotContain(resource.Audience, (await context.OAuthClients.SingleAsync(c => c.Id == client.Id)).AllowedScopes);
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Removing_all_resource_associations_preserves_identity_scopes(bool legacyReservedAudience)
