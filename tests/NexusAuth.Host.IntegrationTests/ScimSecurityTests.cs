@@ -131,6 +131,49 @@ public sealed class ScimSecurityTests : IClassFixture<ScimSecurityFactory>
     }
 
     [Fact]
+    public async Task Pathless_patch_matches_contact_attributes_case_insensitively_and_supports_removal()
+    {
+        using var client = CreateClient(ReadWriteToken);
+        var id = await CreateUserAsync(client, UserJson("contacts", true, "old@example.test", "+12025550100"));
+        var url = $"/scim/v2/Users/{id}";
+        var patch = await client.SendAsync(ScimRequest(HttpMethod.Patch, url, PatchJson("""
+            {"op":"replace","value":{"Emails":[{"Value":"new@example.test","Primary":true}],"PhoneNumbers":[{"VALUE":"+12025550101"}]}}
+            """)));
+        foreach (var response in new[] { patch, await client.GetAsync(url) })
+        {
+            using var user = await ReadJsonAsync(response.EnsureSuccessStatusCode());
+            Assert.Equal("new@example.test", user.RootElement.GetProperty("emails")[0].GetProperty("value").GetString());
+            Assert.Equal("+12025550101", user.RootElement.GetProperty("phoneNumbers")[0].GetProperty("value").GetString());
+        }
+
+        (await client.SendAsync(ScimRequest(HttpMethod.Patch, url, PatchJson("""
+            {"op":"remove","path":"emails.value"},{"op":"replace","value":{"phoneNumbers":[]}}
+            """)))).EnsureSuccessStatusCode();
+        Assert.Null(FindUser(id).Email);
+        Assert.Null(FindUser(id).PhoneNumber);
+    }
+
+    [Theory]
+    [InlineData("""{"emails":[{"type":"work"}]}""")]
+    [InlineData("""{"phoneNumbers":[{"value":123}]}""")]
+    [InlineData("""{"emails":[{"value":"one@example.test","Value":"two@example.test"}]}""")]
+    [InlineData("""{"emails":[{"value":"one@example.test","primary":true},{"value":"two@example.test"}]}""")]
+    [InlineData("""{"phoneNumbers":[{"value":"+12025550101"},{"value":"+12025550102"}]}""")]
+    public async Task Invalid_pathless_contact_patch_leaves_stored_values_unchanged(string contacts)
+    {
+        using var client = CreateClient(ReadWriteToken);
+        var id = await CreateUserAsync(client, UserJson("contacts", true, "old@example.test", "+12025550100"));
+        var url = $"/scim/v2/Users/{id}";
+        var patch = await client.SendAsync(ScimRequest(HttpMethod.Patch, url,
+            PatchJson($$"""{"op":"add","value":{{contacts}}}""")));
+        await AssertScimErrorAsync(patch, HttpStatusCode.BadRequest, "invalidValue");
+        using var user = await ReadJsonAsync(await client.GetAsync(url));
+        Assert.Equal("old@example.test", user.RootElement.GetProperty("emails")[0].GetProperty("value").GetString());
+        Assert.Equal("+12025550100", user.RootElement.GetProperty("phoneNumbers")[0].GetProperty("value").GetString());
+        Assert.Empty(factory.Revocations);
+    }
+
+    [Fact]
     public async Task Duplicate_phone_number_and_normalized_email_return_uniqueness_errors()
     {
         using var client = CreateClient(ReadWriteToken);

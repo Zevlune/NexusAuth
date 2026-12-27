@@ -23,7 +23,8 @@ public sealed record AuthenticationDataCleanupResult(
     int LoginAuditLogs,
     int ConsentRequests = 0,
     int AuthorizationReauthenticationRequests = 0,
-    int EmailVerificationChallenges = 0)
+    int EmailVerificationChallenges = 0,
+    int EmailVerificationEvents = 0)
 {
     public int Total => AuthorizationCodes
         + RefreshTokens
@@ -34,5 +35,6 @@ public sealed record AuthenticationDataCleanupResult(
         + LoginAuditLogs
         + ConsentRequests
         + AuthorizationReauthenticationRequests
-        + EmailVerificationChallenges;
+        + EmailVerificationChallenges
+        + EmailVerificationEvents;
 }

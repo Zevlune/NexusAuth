@@ -32,7 +32,8 @@ public sealed class AuthenticationDataCleanupHostedService(
                         "refresh tokens {RefreshTokens}, device authorizations {DeviceAuthorizations}, " +
                         "token blacklist entries {TokenBlacklistEntries}, WebAuthn challenges {WebAuthnChallenges}, " +
                         "SSO sessions {SsoSessions}, login audit logs {LoginAuditLogs}, consent requests {ConsentRequests}, " +
-                        "email verification challenges {EmailVerificationChallenges}.",
+                        "authorization reauthentication requests {AuthorizationReauthenticationRequests}, " +
+                        "email verification challenges {EmailVerificationChallenges}, email verification events {EmailVerificationEvents}.",
                         result.Total,
                         result.AuthorizationCodes,
                         result.RefreshTokens,
@@ -42,7 +43,9 @@ public sealed class AuthenticationDataCleanupHostedService(
                         result.SsoSessions,
                         result.LoginAuditLogs,
                         result.ConsentRequests,
-                        result.EmailVerificationChallenges);
+                        result.AuthorizationReauthenticationRequests,
+                        result.EmailVerificationChallenges,
+                        result.EmailVerificationEvents);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
