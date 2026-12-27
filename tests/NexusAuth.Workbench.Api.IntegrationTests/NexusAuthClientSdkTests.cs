@@ -9,6 +9,8 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Configuration;
@@ -147,6 +149,7 @@ public sealed class NexusAuthClientSdkTests
     [Theory]
     [InlineData(null, "https://app.test/auth/callback")]
     [InlineData("/apps/42?tab=keys", "https://app.test/apps/42?tab=keys")]
+    [InlineData("/oauth/client-management?page=2#list", "https://app.test/oauth/client-management?page=2#list")]
     [InlineData("//evil.test/steal", "https://app.test/auth/callback")]
     [InlineData("/\\evil.test", "https://app.test/auth/callback")]
     [InlineData("https://evil.test/", "https://app.test/auth/callback")]
@@ -198,6 +201,66 @@ public sealed class NexusAuthClientSdkTests
         Assert.StartsWith(Authority + "/connect/authorize", response.Headers.Location!.ToString());
     }
 
+    [Theory]
+    [InlineData("/api/auth", "/api/auth", null)]
+    [InlineData("/account", "/account", null)]
+    [InlineData("account/", "/account", null)]
+    [InlineData("/account", "/portal/account", "/portal")]
+    public async Task Page_challenge_uses_the_mapped_login_prefix_and_api_responses_remain_status_codes(
+        string prefix, string expectedPrefix, string? groupPrefix)
+    {
+        await using var app = await StartAppAsync(
+            options => options.LoginResponse = NexusAuthLoginResponse.Redirect, prefix, groupPrefix: groupPrefix);
+        using var client = app.GetTestClient();
+
+        using var page = await client.GetAsync("/members?tab=keys");
+        Assert.Equal(HttpStatusCode.Redirect, page.StatusCode);
+        var location = page.Headers.Location!;
+        Assert.Equal(expectedPrefix + "/login", location.AbsolutePath);
+        Assert.Equal("/members?tab=keys", QueryHelpers.ParseQuery(location.Query)["ReturnUrl"].ToString());
+        using var login = await client.GetAsync(location);
+        Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
+        Assert.StartsWith(Authority + "/connect/authorize", login.Headers.Location!.ToString());
+
+        using var unauthorized = await client.GetAsync("/api/private");
+        using var forbidden = await client.GetAsync("/api/forbidden");
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+
+        var cache = app.Services.GetRequiredService<IOptionsMonitorCache<CookieAuthenticationOptions>>();
+        var cookie = app.Services.GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>();
+        cache.TryRemove("NexusAuth.Cookie");
+        Assert.Equal(expectedPrefix + "/login", cookie.Get("NexusAuth.Cookie").LoginPath.Value);
+    }
+
+    [Theory]
+    [InlineData("https://app.test/", null, "https://app.test/auth/callback")]
+    [InlineData("https://app.test/?signedout=true", null, "https://app.test/auth/callback")]
+    [InlineData("https://app.test/?signedout=true#done", null, "https://app.test/auth/callback")]
+    [InlineData("https://app.test/portal/?signedout=true", null, "https://app.test/portal/auth/callback")]
+    [InlineData("https://app.test/?signedout=true", "https://frontend.test/portal/?mode=one", "https://frontend.test/portal/auth/callback")]
+    public async Task Login_and_failure_redirects_append_paths_without_logout_query(
+        string logoutUri, string? frontendBase, string expected)
+    {
+        await using var app = await StartAppAsync(settings: new()
+        {
+            ["Auth:PostLogoutRedirectUri"] = logoutUri,
+            ["Auth:Frontend:BaseUri"] = frontendBase,
+        });
+        using var client = app.GetTestClient();
+        using var response = await client.GetAsync("/api/auth/login");
+        var body = await response.Content.ReadFromJsonAsync<Dictionary<string, string>>();
+        var authorize = QueryHelpers.ParseQuery(new Uri(body!["authorizeUrl"]).Query);
+        var oidc = app.Services.GetRequiredService<IOptionsMonitor<OpenIdConnectOptions>>().Get("NexusAuth.OpenIdConnect");
+        Assert.Equal(expected, oidc.StateDataFormat.Unprotect(authorize["state"])!.RedirectUri);
+        Assert.Equal(logoutUri, app.Services.GetRequiredService<IOptions<NexusAuthClientOptions>>().Value.PostLogoutRedirectUri);
+
+        using var failed = await client.GetAsync("/signin-oidc?error=invalid_request");
+        Assert.Equal(HttpStatusCode.Redirect, failed.StatusCode);
+        Assert.Equal(expected.Replace("/auth/callback", "/login") + "?error=invalid_callback",
+            failed.Headers.Location!.ToString());
+    }
+
     [Fact]
     public async Task Cluster_nodes_exchange_a_rotating_refresh_token_only_once()
     {
@@ -245,18 +308,26 @@ public sealed class NexusAuthClientSdkTests
         Assert.All(results, result => Assert.Equal("rotated-refresh", result.RefreshToken));
     }
 
-    private static async Task<WebApplication> StartAppAsync(Action<NexusAuthEndpointOptions>? endpoints = null)
+    private static async Task<WebApplication> StartAppAsync(Action<NexusAuthEndpointOptions>? endpoints = null,
+        string prefix = NexusAuthEndpoints.DefaultPrefix, Dictionary<string, string?>? settings = null,
+        string? groupPrefix = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing" });
         builder.WebHost.UseTestServer();
-        builder.Configuration.AddInMemoryCollection(Settings());
+        builder.Configuration.AddInMemoryCollection(Settings(settings));
         builder.Services.AddNexusAuthClient(builder.Configuration);
         builder.Services.AddAuthorization();
         UseStaticMetadata(builder.Services, new CapturingBackchannel());
         var app = builder.Build();
         app.UseAuthentication();
         app.UseAuthorization();
-        app.MapNexusAuthEndpoints(configure: endpoints);
+        _ = app.Services.GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>().Get("NexusAuth.Cookie");
+        IEndpointRouteBuilder routes = groupPrefix is null ? app : app.MapGroup(groupPrefix);
+        routes.MapNexusAuthEndpoints(prefix, endpoints);
+        app.MapGet("/members", () => "members").RequireAuthorization();
+        app.MapGet("/api/private", () => "private").RequireAuthorization().DisableCookieRedirect();
+        app.MapGet("/api/forbidden", () => Results.Forbid(authenticationSchemes: ["NexusAuth.Cookie"]))
+            .DisableCookieRedirect();
         await app.StartAsync();
         return app;
     }

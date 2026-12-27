@@ -5,6 +5,8 @@ namespace NexusAuth.Extension;
 /// </summary>
 public sealed class NexusAuthClientSetup
 {
+    internal string LoginPath { get; set; } = NexusAuthEndpoints.DefaultPrefix + "/login";
+
     /// <summary>默认方案：按请求是否带 Authorization 头选择 Bearer 或 Cookie。</summary>
     public string DefaultScheme { get; set; } = "NexusAuth";
 
