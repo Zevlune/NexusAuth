@@ -12,7 +12,7 @@ RUN dotnet publish src/NexusAuth.Host/NexusAuth.Host.csproj \
     --no-restore \
     --no-self-contained
 
-FROM 18790997531/dotnet-runtime-coverage:10.0-beta-v1 AS runtime
+FROM 18790997531/dotnet-runtime-coverage:10.0-beta-v1@sha256:36335d7365cbe2733d37a34f8547aff155b7d366715eaf8dca2d4b12cb7a46c4 AS runtime
 WORKDIR /app
 
 # CI 生成 start.sh 时会传入这个构建参数。

@@ -118,10 +118,41 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Generate Host runtime startup script
+        shell: bash
+        run: |
+          cat > start.sh <<'EOF'
+          #!/bin/sh
+          set -eu
+
+          app_pid=""
+
+          # Forward container stop signals to the background .NET process.
+          stop_app() {
+            [ -z "$app_pid" ] || kill "$app_pid" 2>/dev/null || true
+          }
+          trap stop_app INT TERM EXIT
+
+          # PR CI disables the coverage sidecar and starts only the Host application.
+          dotnet NexusAuth.Host.dll --urls "http://+:8080" &
+          app_pid=$!
+          wait "$app_pid"
+          EOF
+          chmod 0555 start.sh
       - name: Build pinned images and check the installed runtime
         shell: bash
         run: |
           for file in src/NexusAuth.Host/Dockerfile admin/src/NexusAuth.Workbench.Api/Dockerfile; do
+            if [[ "$file" == "src/NexusAuth.Host/Dockerfile" ]]; then
+              # The coverage image is digest-pinned; validate installed .NET 10 runtimes.
+              docker build --build-arg coverage=false -f "$file" -t nexusauth:ci .
+              runtimes=$(docker run --rm --network none --entrypoint dotnet nexusauth:ci --list-runtimes)
+              grep -E '^Microsoft\.NETCore\.App 10\.' <<< "$runtimes"
+              grep -E '^Microsoft\.AspNetCore\.App 10\.' <<< "$runtimes"
+              continue
+            fi
+
+            # The API image uses an exact ASP.NET Core patch version and digest.
             docker build -f "$file" -t nexusauth:ci .
             expected=$(sed -n 's|^FROM mcr.microsoft.com/dotnet/aspnet:\([^@]*\)@sha256:.*|\1|p' "$file")
             test -n "$expected"
