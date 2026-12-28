@@ -117,7 +117,8 @@ jobs:
           trap stop_children INT TERM EXIT
 
           if [ "${COVERAGE:-false}" = "true" ]; then
-            sidecar_dll="${SIDECAR_DLL:-/sidecar/sidecar.dll}"
+            # 默认入口与 Host 基础镜像中的文件路径及大小写一致，部署时可用 SIDECAR_DLL 覆盖。
+            sidecar_dll="${SIDECAR_DLL:-/opt/coverage-sidecar/Coverage.Sidecar.dll}"
             if [ ! -f "$sidecar_dll" ]; then
               echo "Sidecar is enabled, but '$sidecar_dll' does not exist." >&2
               exit 1
