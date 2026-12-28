@@ -40,13 +40,18 @@ public sealed class OpenApiCredentialRepository(IUnitOfWork unitOfWork)
     public async Task<bool> RevokeAsync(Guid id, DateTimeOffset now, CancellationToken ct = default)
     {
         DateTimeOffset? revokedAt = now.ToUniversalTime();
-        var affected = await dbContext.Set<OpenApiCredential>()
-            .Where(credential => credential.Id == id)
+        var credentials = dbContext.Set<OpenApiCredential>().Where(credential => credential.Id == id);
+        var affected = await credentials
+            .Where(credential => credential.IsActive || credential.RevokedAt == null)
             .ExecuteUpdateAsync(
                 setters => setters
                     .SetProperty(credential => credential.IsActive, false)
                     .SetProperty(credential => credential.RevokedAt, credential => credential.RevokedAt ?? revokedAt),
                 ct);
-        return affected == 1;
+        if (affected == 0 && !await credentials.AnyAsync(c => !c.IsActive && c.RevokedAt != null, ct))
+            return false;
+        if (dbContext is DbContext db)
+            db.ReportRevocation<OpenApiCredential>(id, affected == 1);
+        return true;
     }
 }

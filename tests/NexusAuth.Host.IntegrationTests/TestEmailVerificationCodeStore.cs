@@ -17,6 +17,7 @@ internal sealed class TestEmailVerificationCodeStore : IEmailVerificationCodeSto
         byte[] salt,
         DateTimeOffset now,
         TimeSpan lifetime,
+        TimeSpan cooldown,
         int maxAttempts,
         CancellationToken cancellationToken = default)
     {

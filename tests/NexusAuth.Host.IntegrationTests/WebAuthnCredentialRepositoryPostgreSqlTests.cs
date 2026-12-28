@@ -35,7 +35,7 @@ public sealed class WebAuthnCredentialRepositoryPostgreSqlTests
             Assert.False(await repository.TryAddIfUserSecurityEpochAsync(
                 staleCredential,
                 staleEpoch,
-                DateTimeOffset.UtcNow.AddMinutes(5)));
+                DateTimeOffset.UtcNow.AddMinutes(5), []));
             Assert.False(await context.WebAuthnCredentials.AsNoTracking()
                 .AnyAsync(item => item.Id == staleCredential.Id));
 
@@ -43,13 +43,13 @@ public sealed class WebAuthnCredentialRepositoryPostgreSqlTests
             Assert.True(await repository.TryAddIfUserSecurityEpochAsync(
                 currentCredential,
                 currentEpoch,
-                DateTimeOffset.UtcNow.AddMinutes(5)));
+                DateTimeOffset.UtcNow.AddMinutes(5), []));
             Assert.True(await context.WebAuthnCredentials.AsNoTracking()
                 .AnyAsync(item => item.Id == currentCredential.Id));
             Assert.False(await repository.TryAddIfUserSecurityEpochAsync(
                 currentCredential,
                 currentEpoch,
-                DateTimeOffset.UtcNow.AddMinutes(5)));
+                DateTimeOffset.UtcNow.AddMinutes(5), []));
         }
         finally
         {
@@ -85,7 +85,7 @@ public sealed class WebAuthnCredentialRepositoryPostgreSqlTests
             var credential = CreateCredential(userId, DateTimeOffset.UtcNow);
             await using var registrationContext = CreateContext();
             var registration = new WebAuthnCredentialRepository(new TestUnitOfWork(registrationContext))
-                .TryAddIfUserSecurityEpochAsync(credential, epoch, deadline);
+                .TryAddIfUserSecurityEpochAsync(credential, epoch, deadline, []);
 
             await Task.Delay(150);
             Assert.False(registration.IsCompleted);
@@ -100,6 +100,132 @@ public sealed class WebAuthnCredentialRepositoryPostgreSqlTests
             await using var verifyContext = CreateContext();
             Assert.False(await verifyContext.WebAuthnCredentials.AsNoTracking()
                 .AnyAsync(item => item.Id == credential.Id));
+        }
+        finally
+        {
+            await DeleteUserAsync(userId);
+        }
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Registration_waits_for_totp_change_and_rejects_stale_factor_set(bool disable)
+    {
+        var userId = await SeedUserAsync();
+        try
+        {
+            await using var factorContext = CreateContext();
+            var user = await factorContext.Users.SingleAsync(item => item.Id == userId);
+            var now = DateTimeOffset.UtcNow;
+            var totp = UserCredential.CreatePendingTotp(userId, "protected-secret", now.AddMinutes(5), now: now);
+            factorContext.Add(totp);
+            await factorContext.SaveChangesAsync();
+            var factorRepository = new UserCredentialRepository(new TestUnitOfWork(factorContext));
+            if (disable)
+                Assert.True(await factorRepository.TryConfirmTotpAsync(totp.Id, userId, "protected-secret", 1, now, user.Version));
+
+            await using var transaction = await factorContext.Database.BeginTransactionAsync();
+            if (disable)
+                Assert.True(await factorRepository.DisableAsync(totp.Id, userId, now));
+            else
+                Assert.True(await factorRepository.TryConfirmTotpAsync(totp.Id, userId, "protected-secret", 1, now, user.Version));
+
+            var credential = CreateCredential(userId, now);
+            await using var registrationContext = CreateContext();
+            var registration = new WebAuthnCredentialRepository(new TestUnitOfWork(registrationContext))
+                .TryAddIfUserSecurityEpochAsync(credential, user.TokenInvalidBefore, now.AddMinutes(5), disable ? [totp.Id] : []);
+            await Task.Delay(150);
+            Assert.False(registration.IsCompleted);
+
+            await transaction.CommitAsync();
+            Assert.False(await registration.WaitAsync(TimeSpan.FromSeconds(5)));
+            await using var verifyContext = CreateContext();
+            Assert.False(await verifyContext.WebAuthnCredentials.AsNoTracking().AnyAsync(item => item.Id == credential.Id));
+        }
+        finally
+        {
+            await DeleteUserAsync(userId);
+        }
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(0)]
+    public async Task Registration_uses_ambient_transaction_and_rollback_leaves_no_credential(int _)
+    {
+        var userId = await SeedUserAsync();
+        try
+        {
+            var credential = CreateCredential(userId, DateTimeOffset.UtcNow);
+            await using (var context = CreateContext())
+            await using (var transaction = await context.Database.BeginTransactionAsync())
+            {
+                var user = await context.Users.SingleAsync(item => item.Id == userId);
+                Assert.True(await new WebAuthnCredentialRepository(new TestUnitOfWork(context))
+                    .TryAddIfUserSecurityEpochAsync(credential, user.TokenInvalidBefore, DateTimeOffset.UtcNow.AddMinutes(5), []));
+                await Assert.ThrowsAsync<PostgresException>(async () =>
+                    await context.Database.ExecuteSqlRawAsync("SELECT 1 / 0"));
+                await transaction.RollbackAsync();
+            }
+
+            await using var verifyContext = CreateContext();
+            Assert.False(await verifyContext.WebAuthnCredentials.AsNoTracking().AnyAsync(item => item.Id == credential.Id));
+        }
+        finally
+        {
+            await DeleteUserAsync(userId);
+        }
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(0)]
+    public async Task Registration_rejects_repeatable_read_transactions(int _)
+    {
+        var userId = await SeedUserAsync();
+        try
+        {
+            await using var context = CreateContext();
+            await using var transaction = await context.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            var user = await context.Users.SingleAsync(item => item.Id == userId);
+            var credential = CreateCredential(userId, DateTimeOffset.UtcNow);
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                new WebAuthnCredentialRepository(new TestUnitOfWork(context))
+                    .TryAddIfUserSecurityEpochAsync(credential, user.TokenInvalidBefore, DateTimeOffset.UtcNow.AddMinutes(5), []));
+            Assert.False(await context.WebAuthnCredentials.AsNoTracking().AnyAsync(item => item.Id == credential.Id));
+            await transaction.RollbackAsync();
+        }
+        finally
+        {
+            await DeleteUserAsync(userId);
+        }
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(0)]
+    public async Task Matching_totp_authorization_can_register_a_second_passkey(int _)
+    {
+        var userId = await SeedUserAsync();
+        try
+        {
+            await using var context = CreateContext();
+            var user = await context.Users.SingleAsync(item => item.Id == userId);
+            var now = DateTimeOffset.UtcNow;
+            var totp = UserCredential.CreatePendingTotp(userId, "protected-secret", now.AddMinutes(5), now: now);
+            context.Add(totp);
+            await context.SaveChangesAsync();
+            Assert.True(await new UserCredentialRepository(new TestUnitOfWork(context))
+                .TryConfirmTotpAsync(totp.Id, userId, "protected-secret", 1, now, user.Version));
+
+            var repository = new WebAuthnCredentialRepository(new TestUnitOfWork(context));
+            Assert.True(await repository.TryAddIfUserSecurityEpochAsync(
+                CreateCredential(userId, now), user.TokenInvalidBefore, now.AddMinutes(5), [totp.Id]));
+            Assert.True(await repository.TryAddIfUserSecurityEpochAsync(
+                CreateCredential(userId, now), user.TokenInvalidBefore, now.AddMinutes(5), [totp.Id]));
+            Assert.Equal(2, await context.WebAuthnCredentials.CountAsync(item => item.UserId == userId));
         }
         finally
         {
@@ -178,6 +304,7 @@ public sealed class WebAuthnCredentialRepositoryPostgreSqlTests
         await using var context = CreateContext();
         await context.WebAuthnCredentials.Where(item => item.UserId == userId).ExecuteDeleteAsync();
         await context.WebAuthnChallenges.Where(item => item.UserId == userId).ExecuteDeleteAsync();
+        await context.UserCredentials.Where(item => item.UserId == userId).ExecuteDeleteAsync();
         await context.Users.Where(item => item.Id == userId).ExecuteDeleteAsync();
     }
 

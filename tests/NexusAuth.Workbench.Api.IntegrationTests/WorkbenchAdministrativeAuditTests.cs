@@ -89,6 +89,37 @@ public sealed class WorkbenchAdministrativeAuditTests(
         Assert.Equal("Bearer", audit.Authentication);
     }
 
+    [Theory]
+    [InlineData("scim-credentials", "ScimCredentials.Revoke")]
+    [InlineData("open-api-credentials", "OpenApiCredentials.Revoke")]
+    public async Task Credential_revoke_audits_missing_and_denied_requests_without_changes(
+        string route, string action)
+    {
+        fixture.AuditLog.Clear();
+        using var client = fixture.CreateBearerClient(
+            WorkbenchAdministrationAuthorizationFixture.AdministratorId);
+        var credentialId = WorkbenchAdministrationAuthorizationFixture.TargetUserId;
+
+        using var missing = await client.PostAsync($"/api/{route}/{Guid.NewGuid()}/revoke", null);
+
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        var missingAudit = Assert.Single(fixture.AuditLog.Snapshot(), item => item.AuditAction == action);
+        Assert.Equal("Failed", missingAudit.AuditOutcome);
+        Assert.Equal("none", missingAudit.CredentialId);
+        Assert.Equal(string.Empty, missingAudit.Changes);
+
+        fixture.AuditLog.Clear();
+        using var unauthorizedClient = fixture.CreateBearerClient(
+            WorkbenchAdministrationAuthorizationFixture.OrdinaryUserId);
+        using var denied = await unauthorizedClient.PostAsync($"/api/{route}/{credentialId}/revoke", null);
+
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        var deniedAudit = Assert.Single(fixture.AuditLog.Snapshot(), item => item.AuditAction == action);
+        Assert.Equal("Denied", deniedAudit.AuditOutcome);
+        Assert.Equal("none", deniedAudit.CredentialId);
+        Assert.Equal(string.Empty, deniedAudit.Changes);
+    }
+
     private async Task<HttpClient> SignInAdministratorAsync(string baseAddress)
     {
         var client = fixture.CreateAnonymousClient(baseAddress);

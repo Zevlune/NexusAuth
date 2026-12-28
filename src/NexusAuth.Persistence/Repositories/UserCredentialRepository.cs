@@ -16,8 +16,11 @@ public sealed class UserCredentialRepository(IUnitOfWork unitOfWork)
 
     public async Task AddAsync(UserCredential credential, CancellationToken ct = default)
     {
-        dbContext.Add(credential);
-        await unitOfWork.CommitAsync(ct);
+        await UserSecurityTransaction.ExecuteAsync(dbContext, credential.UserId, async transactionCt =>
+        {
+            dbContext.Add(credential);
+            return await unitOfWork.CommitAsync(transactionCt);
+        }, ct);
     }
 
     public async Task<IReadOnlyList<UserCredential>> GetEnabledTotpAsync(Guid userId, CancellationToken ct = default) =>
@@ -43,18 +46,21 @@ public sealed class UserCredentialRepository(IUnitOfWork unitOfWork)
     public async Task<bool> TryConfirmTotpAsync(Guid credentialId, Guid userId, string expectedProtectedSecret, long counter, DateTimeOffset now, uint expectedUserVersion, CancellationToken ct = default)
     {
         now = now.ToUniversalTime();
-        var affected = await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
-            UPDATE nexusauth.user_credentials
-            SET secret_protected = pending_secret_protected, pending_secret_protected = NULL,
-                pending_expires_at = NULL, is_enabled = true, last_used_counter = {counter}, updated_at = {now}
-            WHERE id = {credentialId} AND user_id = {userId} AND type = 'totp' AND is_enabled = false
-              AND pending_secret_protected = {expectedProtectedSecret}
-              AND pending_expires_at IS NOT NULL AND pending_expires_at > {now}
-              AND EXISTS (
-                  SELECT 1 FROM nexusauth.users u
-                  WHERE u.id = {userId} AND u.xmin::text = {expectedUserVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)});
-            """, ct);
-        return affected == 1;
+        return await UserSecurityTransaction.ExecuteAsync(dbContext, userId, async transactionCt =>
+        {
+            var affected = await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE nexusauth.user_credentials
+                SET secret_protected = pending_secret_protected, pending_secret_protected = NULL,
+                    pending_expires_at = NULL, is_enabled = true, last_used_counter = {counter}, updated_at = {now}
+                WHERE id = {credentialId} AND user_id = {userId} AND type = 'totp' AND is_enabled = false
+                  AND pending_secret_protected = {expectedProtectedSecret}
+                  AND pending_expires_at IS NOT NULL AND pending_expires_at > {now}
+                  AND EXISTS (
+                      SELECT 1 FROM nexusauth.users u
+                      WHERE u.id = {userId} AND u.xmin::text = {expectedUserVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)});
+                """, transactionCt);
+            return affected == 1;
+        }, ct);
     }
 
     public async Task<bool> TryUseTotpCounterAsync(Guid credentialId, Guid userId, long counter, DateTimeOffset now, CancellationToken ct = default)
@@ -72,30 +78,33 @@ public sealed class UserCredentialRepository(IUnitOfWork unitOfWork)
     public async Task<bool> DisableAsync(Guid credentialId, Guid userId, DateTimeOffset now, CancellationToken ct = default)
     {
         now = now.ToUniversalTime();
-        var affected = await dbContext.Set<UserCredential>()
-            .Where(credential => credential.Id == credentialId && credential.UserId == userId && credential.IsEnabled)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(credential => credential.IsEnabled, false)
-                .SetProperty(credential => credential.SecretProtected, (string?)null)
-                .SetProperty(credential => credential.LastUsedCounter, (long?)null)
-                .SetProperty(credential => credential.DisabledAt, now)
-                .SetProperty(credential => credential.UpdatedAt, now), ct);
-        return affected == 1;
+        return await UserSecurityTransaction.ExecuteAsync(dbContext, userId, async transactionCt =>
+        {
+            var affected = await dbContext.Set<UserCredential>()
+                .Where(credential => credential.Id == credentialId && credential.UserId == userId && credential.IsEnabled)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(credential => credential.IsEnabled, false)
+                    .SetProperty(credential => credential.SecretProtected, (string?)null)
+                    .SetProperty(credential => credential.LastUsedCounter, (long?)null)
+                    .SetProperty(credential => credential.DisabledAt, now)
+                    .SetProperty(credential => credential.UpdatedAt, now), transactionCt);
+            return affected == 1;
+        }, ct);
     }
 
     public Task<int> DisableAllTotpAsync(Guid userId, DateTimeOffset now, CancellationToken ct = default)
     {
         now = now.ToUniversalTime();
-        return dbContext.Set<UserCredential>()
-            .Where(credential => credential.UserId == userId && credential.Type == UserCredential.TotpType
-                && (credential.IsEnabled || credential.PendingSecretProtected != null))
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(credential => credential.IsEnabled, false)
-                .SetProperty(credential => credential.SecretProtected, (string?)null)
-                .SetProperty(credential => credential.PendingSecretProtected, (string?)null)
-                .SetProperty(credential => credential.PendingExpiresAt, (DateTimeOffset?)null)
-                .SetProperty(credential => credential.LastUsedCounter, (long?)null)
-                .SetProperty(credential => credential.DisabledAt, now)
-                .SetProperty(credential => credential.UpdatedAt, now), ct);
+        return UserSecurityTransaction.ExecuteAsync(dbContext, userId, transactionCt => dbContext.Set<UserCredential>()
+                .Where(credential => credential.UserId == userId && credential.Type == UserCredential.TotpType
+                    && (credential.IsEnabled || credential.PendingSecretProtected != null))
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(credential => credential.IsEnabled, false)
+                    .SetProperty(credential => credential.SecretProtected, (string?)null)
+                    .SetProperty(credential => credential.PendingSecretProtected, (string?)null)
+                    .SetProperty(credential => credential.PendingExpiresAt, (DateTimeOffset?)null)
+                    .SetProperty(credential => credential.LastUsedCounter, (long?)null)
+                    .SetProperty(credential => credential.DisabledAt, now)
+                    .SetProperty(credential => credential.UpdatedAt, now), transactionCt), ct);
     }
 }

@@ -245,6 +245,36 @@ public sealed class BffAuthenticationTests
     }
 
     [Theory]
+    [MemberData(nameof(VariantCases))]
+    public async Task Offline_logout_removes_browser_cookie_but_an_unexpired_copy_remains_local(BffVariant variant)
+    {
+        using var application = CreateApplication(variant);
+        var provider = application.Provider;
+        provider.InitialExpiresIn = 3600;
+        using var client = application.CreateClient();
+        var login = await StartLoginAsync(client, provider, variant);
+        using var callback = await CompleteCallbackAsync(client, login);
+        var cookies = callback.Headers.GetValues("Set-Cookie")
+            .Select(value => SetCookieHeaderValue.Parse(value))
+            .Where(cookie => cookie.Name.ToString().StartsWith(SessionCookieName(variant), StringComparison.Ordinal)
+                && !IsDeletionCookie(cookie))
+            .Select(cookie => $"{cookie.Name}={cookie.Value}");
+        using var copy = application.CreateClientWithoutCookies();
+        copy.DefaultRequestHeaders.Add("Cookie", string.Join("; ", cookies));
+
+        provider.RevocationUnavailable = true;
+        using var logout = await LogoutAsync(client, origin: FrontendBaseUrl(variant));
+        Assert.Equal(HttpStatusCode.OK, logout.StatusCode);
+        AssertSessionCookieDeleted(logout, variant);
+        Assert.True(provider.RevocationRequests > 0);
+        using var local = await client.GetAsync("/api/auth/me");
+        Assert.Equal(HttpStatusCode.Unauthorized, local.StatusCode);
+        using var existing = await copy.GetAsync("/api/auth/me");
+        Assert.Equal(HttpStatusCode.OK, existing.StatusCode);
+        Assert.Equal(0, provider.RefreshRequests);
+    }
+
+    [Theory]
     [MemberData(nameof(RejectedLogoutSourceCases))]
     public async Task Logout_without_a_trusted_source_preserves_the_local_session(
         BffVariant variant,

@@ -5,8 +5,7 @@ using NexusAuth.Shared.Email;
 
 namespace NexusAuth.Application.Services.Email;
 
-// Process-local protection. A gateway or shared limiter is needed for a
-// deployment-wide limit when multiple hosts accept requests.
+// Reject repeated requests locally before consulting the shared PostgreSQL budget.
 public sealed class EmailSendRateLimiter : IDisposable
 {
     public const int DefaultCapacity = 100_000;

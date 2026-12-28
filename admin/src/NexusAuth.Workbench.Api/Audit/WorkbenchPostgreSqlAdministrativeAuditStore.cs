@@ -17,10 +17,10 @@ public sealed class WorkbenchPostgreSqlAdministrativeAuditStore
     private const string InsertSql = """
         INSERT INTO nexusauth.administrative_audit_logs
             (id, occurred_at, audit_outcome, audit_action, actor_id, authentication,
-             http_method, status_code, target_id, credential_id, route, trace_id)
+             http_method, status_code, target_id, credential_id, route, trace_id, changes)
         VALUES
             (@id, @occurred_at, @audit_outcome, @audit_action, @actor_id, @authentication,
-             @http_method, @status_code, @target_id, @credential_id, @route, @trace_id);
+             @http_method, @status_code, @target_id, @credential_id, @route, @trace_id, @changes);
         """;
 
     private readonly string connectionString;
@@ -68,6 +68,7 @@ public sealed class WorkbenchPostgreSqlAdministrativeAuditStore
         command.Parameters.Add(NullableGuid("@credential_id", ParseGuid(auditEvent.CredentialId)));
         command.Parameters.Add(Varchar("@route", auditEvent.Route, 256));
         command.Parameters.Add(Varchar("@trace_id", auditEvent.TraceId, 128));
+        command.Parameters.Add(Varchar("@changes", auditEvent.Changes, 2048));
 
         await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
@@ -148,7 +149,7 @@ public sealed class WorkbenchPostgreSqlAdministrativeAuditStore
         var offset = (long)(page - 1) * pageSize;
         var sql = $"""
             SELECT id, occurred_at, audit_outcome, audit_action, actor_id, authentication,
-                   http_method, status_code, target_id, credential_id, route, trace_id
+                   http_method, status_code, target_id, credential_id, route, trace_id, changes
             FROM {TableName}{whereClause}
             ORDER BY occurred_at DESC, id DESC
             LIMIT @limit OFFSET @offset;
@@ -180,7 +181,8 @@ public sealed class WorkbenchPostgreSqlAdministrativeAuditStore
                 reader.IsDBNull(8) ? null : reader.GetGuid(8),
                 reader.IsDBNull(9) ? null : reader.GetGuid(9),
                 reader.GetString(10),
-                reader.GetString(11)));
+                reader.GetString(11),
+                reader.GetString(12)));
         }
 
         return items;

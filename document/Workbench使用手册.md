@@ -564,6 +564,8 @@ Dashboard 的菜单和路由都由 `src/api/auth.ts` 里的菜单定义动态生
 
 ### 9.5 登录记录（审计）
 
+管理写入与登录审计分开查询。管理员可通过 `GET /api/administrative-audits` 按操作、操作者、认证方式、结果和时间筛选。SCIM 管理凭据的创建与使用分别由管理员 ID 和凭据 ID 追溯。升级前请核对[审计表迁移与变更摘要说明](2026-12-26-升级清单.md)。
+
 入口：“应用中心 → 登录记录”（`/oauth/login-audit-management`）。可按关键词、结果（成功/失败）、来源应用筛选，列表显示登录账号、结果、来源应用、IP、失败原因、客户端（User-Agent）、登录时间。数据来自 `GET /api/login-audits`。
 
 ### 9.6 SCIM 凭证

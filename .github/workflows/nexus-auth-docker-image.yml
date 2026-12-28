@@ -1,131 +1,29 @@
 name: Build and Push NexusAuth Docker Image
 run-name: Build and push NexusAuth:${{ inputs.tag }}
 
-# 该工作流手动触发，每次构建时可以选择镜像标签和 coverage 模式。
 on:
   workflow_dispatch:
     inputs:
-      # 要发布到 NexusAuth 镜像仓库的 Docker 标签。
       tag:
-        description: 'Docker image tag (for example, 1.0.8 or latest)'
+        description: 'New immutable version tag (for example, 1.0.8)'
         required: true
         type: string
-      # 开启后，容器启动脚本会同时启动 runtime 基础镜像中的 coverage sidecar。
       coverage:
         description: 'Start the runtime sidecar for coverage collection'
         required: true
         default: false
         type: boolean
 
-# 该任务只需要在 checkout 时读取仓库内容。
 permissions:
   contents: read
-
-# 下面构建并推送步骤使用的 Docker 镜像仓库。
-env:
-  DOCKER_IMAGE: 18790997531/nexusauth
+  id-token: write
+  attestations: write
 
 jobs:
-  build-and-push:
-    # 使用 GitHub Linux runner 构建，发布平台由下方的 linux/amd64 指定。
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Validate image tag
-        shell: bash
-        env:
-          IMAGE_TAG: ${{ inputs.tag }}
-        run: |
-          # 在登录镜像仓库和开始构建前，先拒绝不合法的镜像标签。
-          if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
-            echo '::error::Invalid Docker tag. Use 1-128 letters, digits, underscores, dots or hyphens; start with a letter, digit or underscore.'
-            exit 1
-          fi
-
-      # 拉取仓库，让 Docker 构建上下文包含源代码、deploy.toml 和 Dockerfile。
-      - name: Checkout source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      # 在 CI 工作区生成 runtime 入口脚本，下一步由 Dockerfile 复制进镜像。
-      - name: Generate runtime startup script
-        shell: bash
-        run: |
-          cat > start.sh <<'EOF'
-          #!/bin/sh
-          set -eu
-
-          # COVERAGE 由 Dockerfile 根据 coverage 构建参数提供。
-          # 默认值为 false，普通镜像只运行业务进程。
-          # 应用默认监听 8080，coverage sidecar 默认监听 6200。
-          export ASPNETCORE_HTTP_PORTS="${ASPNETCORE_HTTP_PORTS:-8080}"
-          export SIDECAR_PORT="${SIDECAR_PORT:-6200}"
-          sidecar_pid=""
-          app_pid=""
-
-          # 启动脚本收到停止信号时，转发给两个后台 .NET 进程。
-          stop_children() {
-            [ -z "$sidecar_pid" ] || kill "$sidecar_pid" 2>/dev/null || true
-            [ -z "$app_pid" ] || kill "$app_pid" 2>/dev/null || true
-          }
-          trap stop_children INT TERM EXIT
-
-          if [ "${COVERAGE:-false}" = "true" ]; then
-            # sidecar 是 runtime 镜像中的常驻 .NET DLL，默认监听 6200。
-            # 如镜像路径变化，可以通过 SIDECAR_DLL 覆盖默认路径。
-            sidecar_dll="${SIDECAR_DLL:-/sidecar/sidecar.dll}"
-
-            # coverage=true 但 runtime 镜像没有 sidecar DLL 时立即失败。
-            if [ ! -f "$sidecar_dll" ]; then
-              echo "Sidecar is enabled, but '$sidecar_dll' does not exist." >&2
-              exit 1
-            fi
-
-            # sidecar 在后台常驻，使用 6200 监听。
-            dotnet "$sidecar_dll" --urls "http://+:${SIDECAR_PORT}" &
-            sidecar_pid=$!
-          fi
-
-          # 业务 DLL 也在后台运行，并显式监听 8080。
-          dotnet NexusAuth.Host.dll --urls "http://+:${ASPNETCORE_HTTP_PORTS}" &
-          app_pid=$!
-
-          # 启动脚本作为容器主进程，等待后台任务，避免脚本结束导致容器退出。
-          if [ "${COVERAGE:-false}" = "true" ]; then
-            wait "$sidecar_pid"
-            sidecar_status=$?
-            wait "$app_pid"
-            app_status=$?
-            [ "$app_status" -ne 0 ] && exit "$app_status"
-            exit "$sidecar_status"
-          fi
-
-          wait "$app_pid"
-          EOF
-          chmod +x start.sh
-
-      # 启用 Docker BuildKit 功能和镜像层缓存。
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      # 使用仓库 Secrets 登录 Docker Hub。
-      - name: Log in to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      # 构建 Host 镜像，把 coverage 模式传给 Dockerfile，并使用指定标签发布。
-      - name: Build and push NexusAuth image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          file: src/NexusAuth.Host/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ env.DOCKER_IMAGE }}:${{ inputs.tag }}
-          # Dockerfile 中的 ARG coverage 会变成 start.sh 使用的 COVERAGE 环境变量。
-          build-args: |
-            coverage=${{ inputs.coverage }}
-          # 复用 GitHub Actions 镜像层缓存，加快后续构建。
-          cache-from: type=gha,scope=nexusauth
-          cache-to: type=gha,scope=nexusauth,mode=max
+  release:
+    uses: ./.github/workflows/nexus-auth-release.yml
+    with:
+      target: host
+      tag: ${{ inputs.tag }}
+      coverage: ${{ inputs.coverage }}
+    secrets: inherit

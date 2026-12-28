@@ -29,4 +29,8 @@ public enum ScimCredentialValidationResult
 
 public sealed record ScimCredentialAuthorization(
     ScimCredentialValidationResult Result,
-    Guid? CredentialId = null);
+    Guid? CredentialId = null)
+{
+    // Insufficient scope never grants a provisioning identity.
+    public Guid? DeniedCredentialId { get; init; }
+}

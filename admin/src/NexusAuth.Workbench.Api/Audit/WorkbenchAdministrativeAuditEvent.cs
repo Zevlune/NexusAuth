@@ -15,4 +15,5 @@ public sealed record WorkbenchAdministrativeAuditEvent(
     string TargetId,
     string CredentialId,
     string Route,
-    string TraceId);
+    string TraceId,
+    string Changes = "");

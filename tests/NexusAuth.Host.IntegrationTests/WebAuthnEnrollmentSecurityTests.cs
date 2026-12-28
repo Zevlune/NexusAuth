@@ -655,6 +655,20 @@ public sealed class WebAuthnEnrollmentSecurityTests
         Assert.Equal(1, webAuthn.ConsumeChallengeCalls);
     }
 
+    [Fact]
+    public async Task Verify_passes_the_authorized_totp_ids_to_registration()
+    {
+        var totp = new TotpStub { Enabled = true };
+        var (page, webAuthn, token) = CreateVerifyPage(totp: totp);
+
+        var result = await page.OnPostVerifyAsync(
+            new PasskeyRegistrationVerificationRequest(token, "flow-token", Credential: null!, DisplayName: "Laptop"),
+            CancellationToken.None);
+
+        Assert.IsType<JsonResult>(result);
+        Assert.Equal(new[] { totp.CredentialId }, webAuthn.ExpectedTotpCredentialIds);
+    }
+
     private static (PasskeyEnrollmentModel Page, WebAuthnStub WebAuthn, string Token) CreateVerifyPage(
         User? user = null,
         Guid? challengeUserId = null,
@@ -662,7 +676,8 @@ public sealed class WebAuthnEnrollmentSecurityTests
         DateTimeOffset? challengeExpiresAt = null,
         WebAuthnChallenge? registrationChallenge = null,
         bool includeChallenge = true,
-        FidoStub? fido = null)
+        FidoStub? fido = null,
+        TotpStub? totp = null)
     {
         user ??= User.Create("alice", "test-password", "Alice");
         var protector = new WebAuthnEnrollmentStateProtector(new EphemeralDataProtectionProvider());
@@ -673,7 +688,7 @@ public sealed class WebAuthnEnrollmentSecurityTests
             user.TokenInvalidBefore,
             enrollmentDeadline,
             null,
-            EmptyTotpFactorState);
+            TotpFactorState.Capture(totp is { Enabled: true } ? [totp.CredentialId] : []));
         var token = protector.Protect(state, TimeSpan.FromMinutes(6));
         var challengeDeadline = challengeExpiresAt ?? now.AddMinutes(2);
         var challenge = includeChallenge
@@ -693,7 +708,8 @@ public sealed class WebAuthnEnrollmentSecurityTests
             new UserStub { FindResult = user }.Service,
             webAuthn,
             principalUserId: user.Id,
-            fido: fido);
+            fido: fido,
+            totp: totp);
         return (page, webAuthn, token);
     }
 
@@ -857,6 +873,7 @@ public sealed class WebAuthnEnrollmentSecurityTests
         public bool RegisterCalled { get; private set; }
         public DateTimeOffset? ExpectedTokenInvalidBefore { get; private set; }
         public DateTimeOffset? ExpectedAuthorizationExpiresAt { get; private set; }
+        public IReadOnlyCollection<Guid>? ExpectedTotpCredentialIds { get; private set; }
 
         public IWebAuthnService Service { get; }
 
@@ -898,6 +915,7 @@ public sealed class WebAuthnEnrollmentSecurityTests
             RegisterCalled = true;
             ExpectedTokenInvalidBefore = (DateTimeOffset?)args[1];
             ExpectedAuthorizationExpiresAt = (DateTimeOffset)args[2]!;
+            ExpectedTotpCredentialIds = (IReadOnlyCollection<Guid>)args[3]!;
             return RegistrationSucceeds;
         }
     }

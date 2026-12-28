@@ -25,14 +25,23 @@ public sealed class WebAuthnCredentialRepository(IUnitOfWork unitOfWork)
         WebAuthnCredential credential,
         DateTimeOffset? expectedTokenInvalidBefore,
         DateTimeOffset authorizationExpiresAt,
+        IReadOnlyCollection<Guid> expectedTotpCredentialIds,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(credential);
+        ArgumentNullException.ThrowIfNull(expectedTotpCredentialIds);
 
-        // Materialize the locked user row first. The server-clock deadline check
-        // in the outer query then runs after any conflicting row lock is released,
-        // so waiting for that lock cannot extend the enrollment authorization.
-        var affected = await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+        return await UserSecurityTransaction.ExecuteAsync(_dbContext, credential.UserId, async transactionCt =>
+        {
+            var currentIds = await _dbContext.Set<UserCredential>().AsNoTracking()
+                .Where(item => item.UserId == credential.UserId
+                    && item.Type == UserCredential.TotpType && item.IsEnabled)
+                .Select(item => item.Id)
+                .ToArrayAsync(transactionCt);
+            if (!currentIds.Order().SequenceEqual(expectedTotpCredentialIds.Order()))
+                return false;
+
+            var affected = await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
             WITH authorized_user AS MATERIALIZED (
                 SELECT users.id
                 FROM nexusauth.users AS users
@@ -72,9 +81,10 @@ public sealed class WebAuthnCredentialRepository(IUnitOfWork unitOfWork)
             FROM authorized_user AS users
             WHERE clock_timestamp() < {authorizationExpiresAt}
             ON CONFLICT (credential_id) DO NOTHING;
-            """, ct);
+            """, transactionCt);
 
-        return affected == 1;
+            return affected == 1;
+        }, ct);
     }
 
     public Task<WebAuthnCredential?> FindByCredentialIdAsync(byte[] credentialId, CancellationToken ct = default)
