@@ -14,4 +14,6 @@ ALTER TABLE nexusauth.oauth_clients
     ALTER COLUMN require_consent SET DEFAULT false,
     ALTER COLUMN require_consent SET NOT NULL;
 
+COMMENT ON COLUMN nexusauth.oauth_clients.require_consent IS '是否要求用户在授权流程中明确确认同意';
+
 COMMIT;

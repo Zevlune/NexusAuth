@@ -12,22 +12,32 @@ RUN dotnet publish src/NexusAuth.Host/NexusAuth.Host.csproj \
     --no-restore \
     --no-self-contained
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.16@sha256:482bca7e7729e4a3231f67968b91a9ae167943e8d9f1c9b3e8f4ec0216c3afeb AS runtime
+FROM 18790997531/dotnet-runtime-coverage:10.0-beta-v1@sha256:36335d7365cbe2733d37a34f8547aff155b7d366715eaf8dca2d4b12cb7a46c4 AS runtime
 WORKDIR /app
+
+# CI 生成 start.sh 时会传入这个构建参数。
+ARG coverage=false
+ENV COVERAGE=${coverage}
+# 应用和 coverage sidecar 的默认监听端口由启动脚本传给进程。
+ENV ASPNETCORE_HTTP_PORTS=8080 \
+    SIDECAR_PORT=6200
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgssapi-krb5-2 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build --chown=$APP_UID:$APP_UID /app/publish .
-RUN mkdir -p /app/App_Data /app/logs /home/app/.aspnet/DataProtection-Keys \
+# 部署平台从镜像中读取这个项目级配置文件。
+COPY deploy.toml /app/deploy.toml
+COPY start.sh /app/start.sh
+RUN chmod 0555 /app/start.sh \
+    && mkdir -p /app/App_Data /app/logs /home/app/.aspnet/DataProtection-Keys \
     && chown -R "$APP_UID:$APP_UID" /app /home/app
 
 ENV HOME=/home/app
 USER $APP_UID
-EXPOSE 8080
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=12 \
     CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080'
 
-ENTRYPOINT ["dotnet", "NexusAuth.Host.dll"]
+ENTRYPOINT ["/app/start.sh"]

@@ -20,3 +20,4 @@ jobs:
     with:
       target: api
       tag: ${{ inputs.tag }}
+    secrets: inherit

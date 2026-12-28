@@ -52,14 +52,30 @@ class ReleaseHardeningTests(unittest.TestCase):
         self.assertIn('Microsoft.AspNetCore.App $expected', runtime_job)
 
     def test_runtime_pins_include_a_fixed_supported_patch(self) -> None:
-        runtime_images = []
-        for relative in ('src/NexusAuth.Host/Dockerfile', 'admin/src/NexusAuth.Workbench.Api/Dockerfile'):
-            contents = (ROOT / relative).read_text(encoding='utf-8')
-            match = re.search(r'^FROM (mcr\.microsoft\.com/dotnet/aspnet:(\d+)\.(\d+)\.(\d+)@sha256:[0-9a-f]{64}) AS runtime$', contents, re.MULTILINE)
-            self.assertIsNotNone(match, relative)
-            self.assertGreaterEqual(tuple(map(int, match.groups()[1:])), (10, 0, 16))
-            runtime_images.append(match.group(1))
-        self.assertEqual(runtime_images[0], runtime_images[1])
+        expected_host = (
+            '18790997531/dotnet-runtime-coverage:10.0-beta-v1@'
+            'sha256:36335d7365cbe2733d37a34f8547aff155b7d366715eaf8dca2d4b12cb7a46c4'
+        )
+        expected_api = (
+            'mcr.microsoft.com/dotnet/aspnet:10.0.16@'
+            'sha256:482bca7e7729e4a3231f67968b91a9ae167943e8d9f1c9b3e8f4ec0216c3afeb'
+        )
+
+        host_contents = (ROOT / 'src/NexusAuth.Host/Dockerfile').read_text(encoding='utf-8')
+        host_match = re.search(r'^FROM (\S+) AS runtime$', host_contents, re.MULTILINE)
+        self.assertIsNotNone(host_match, 'src/NexusAuth.Host/Dockerfile')
+        self.assertEqual(host_match.group(1), expected_host)
+        self.assertRegex(host_match.group(1), r'@sha256:[0-9a-f]{64}$')
+
+        api_contents = (ROOT / 'admin/src/NexusAuth.Workbench.Api/Dockerfile').read_text(encoding='utf-8')
+        api_match = re.search(
+            r'^FROM (mcr\.microsoft\.com/dotnet/aspnet:(\d+)\.(\d+)\.(\d+)@sha256:[0-9a-f]{64}) AS runtime$',
+            api_contents,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(api_match, 'admin/src/NexusAuth.Workbench.Api/Dockerfile')
+        self.assertGreaterEqual(tuple(map(int, api_match.groups()[1:])), (10, 0, 16))
+        self.assertEqual(api_match.group(1), expected_api)
 
     @unittest.skipUnless(BASH, 'Bash is required to execute the release validation script')
     def test_release_validation_rejects_untrusted_inputs_and_existing_tags(self) -> None:

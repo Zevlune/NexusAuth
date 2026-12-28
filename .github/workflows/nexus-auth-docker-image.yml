@@ -8,6 +8,11 @@ on:
         description: 'New immutable version tag (for example, 1.0.8)'
         required: true
         type: string
+      coverage:
+        description: 'Start the runtime sidecar for coverage collection'
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -20,3 +25,5 @@ jobs:
     with:
       target: host
       tag: ${{ inputs.tag }}
+      coverage: ${{ inputs.coverage }}
+    secrets: inherit

@@ -16,7 +16,15 @@ CREATE TABLE IF NOT EXISTS nexusauth.user_external_identities (
         CHECK (last_authenticated_at >= created_at)
 );
 
+COMMENT ON TABLE nexusauth.user_external_identities IS '用户绑定的第三方身份标识';
+COMMENT ON COLUMN nexusauth.user_external_identities.id IS '第三方身份绑定记录的唯一标识';
+COMMENT ON COLUMN nexusauth.user_external_identities.user_id IS '对应的 NexusAuth 用户标识';
+COMMENT ON COLUMN nexusauth.user_external_identities.provider IS '第三方身份提供方类型';
+COMMENT ON COLUMN nexusauth.user_external_identities.issuer IS '签发该身份标识的应用或发行方标识';
 COMMENT ON COLUMN nexusauth.user_external_identities.subject IS '第三方身份提供方签发的用户唯一标识，在同一 provider 和 issuer 下唯一；微信小程序对应 OpenID（issuer 为 AppID）。';
+COMMENT ON COLUMN nexusauth.user_external_identities.union_id IS '第三方平台用于跨应用关联用户的统一标识';
+COMMENT ON COLUMN nexusauth.user_external_identities.created_at IS '身份绑定创建时间';
+COMMENT ON COLUMN nexusauth.user_external_identities.last_authenticated_at IS '最近一次使用该第三方身份完成认证的时间';
 
 CREATE UNIQUE INDEX IF NOT EXISTS ux_user_external_identities_provider_issuer_subject
     ON nexusauth.user_external_identities (provider, issuer, subject);
