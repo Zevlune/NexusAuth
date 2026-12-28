@@ -41,7 +41,7 @@ API 的 `appsettings.Development.json` 默认使用 `Auth:Authority=http://local
 1. 应用启动时请求 `GET /api/auth/me` 检查当前 Workbench Cookie；未登录时显示 `/login`。
 2. 登录页请求 `GET /api/auth/login`，拿到 `authorizeUrl` 后用 `window.location.assign` 跳转。`state`、`nonce` 和 PKCE verifier 由 API 服务端保存，前端不自行拼接敏感参数。
 3. Host 回调 API 的 `GET /signin-oidc`；API 在服务端兑换授权码、校验 ID Token 并写入 HttpOnly Cookie。
-4. API 跳转前端 `/auth/callback`，前端再次检查登录状态并进入 `/dashboard`。
+4. 从管理子页面发起登录时，登录页通过 `returnUrl` 传递已校验的站内路径，登录成功后恢复原路径、查询参数和锚点。直接登录或目标无效时，API 跳转前端 `/auth/callback`，前端再次检查登录状态并进入 `/dashboard`。
 5. 普通管理请求使用同源 Cookie；受保护请求返回 401 时回到登录页。
 6. 退出调用 `POST /api/auth/logout` 清 Cookie；若响应含 `logoutUrl`，浏览器继续跳到 Discovery 声明的 `end_session_endpoint`。
 
@@ -71,10 +71,8 @@ Cookie 名为 `.NexusAuth.Workbench`，是独立的 24 小时会话并开启滑�
 | 应用中心 → 开放 API 凭据 | `/oauth/open-api-credential-management` |
 | 应用中心 → 登录记录 | `/oauth/login-audit-management` |
 | 应用中心 → 服务资源 | `/oauth/api-resource-management` |
-| 智 V V | `/ai-agent` |
-| 验证配置 → 字段取值配置 / 产品配置 / saleRefId 映射配置 / 公司主体映射配置 / 字典配置 | `/field-value-mapping-config` 等 |
 
-不在菜单中但仍在路由表内的地址：新增应用 `/oauth/client-management/create`、编辑应用 `/oauth/client-management/edit/:id`，以及兼容地址 `/oauth/user-management`。“公司主体映射配置”在菜单里有条目，但 `pages/` 下没有对应组件，打开会落到错误页。“智 V V”和“验证配置”下的页面属于扩展/占位模块，不是通用 OAuth 管理能力。
+不在菜单中但仍在路由表内的地址：新增应用 `/oauth/client-management/create`、编辑应用 `/oauth/client-management/edit/:id`，以及兼容地址 `/oauth/user-management`。
 
 各页面的具体操作步骤见 [Workbench 使用手册第 9 节](../../../document/Workbench使用手册.md#9-管理对象与操作步骤)。
 

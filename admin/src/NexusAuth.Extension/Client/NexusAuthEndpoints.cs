@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
@@ -37,7 +38,7 @@ public sealed class NexusAuthEndpointOptions
 /// <summary>BFF 登录、登出与会话查询接口。授权码回调由标准 OIDC 中间件在 CallbackPath 处理。</summary>
 public static class NexusAuthEndpoints
 {
-    /// <summary>默认路由前缀；Cookie 方案的 LoginPath 指向其下的 login。</summary>
+    /// <summary>默认路由前缀；Cookie 方案的 LoginPath 使用映射前缀下的 login。</summary>
     public const string DefaultPrefix = "/api/auth";
 
     private const string LoggerCategory = "NexusAuth.Extension.NexusAuthEndpoints";
@@ -75,6 +76,15 @@ public static class NexusAuthEndpoints
 
         var login = group.MapGet("/login", (HttpContext context, string? returnUrl, CancellationToken ct) =>
             LoginAsync(context, returnUrl, options.LoginResponse, ct)).AllowAnonymous();
+        login.Add(endpoint =>
+        {
+            // Read the composed route so an outer MapGroup prefix is included too.
+            var setup = endpoints.ServiceProvider.GetRequiredService<NexusAuthClientSetup>();
+            var route = ((RouteEndpointBuilder)endpoint).RoutePattern;
+            setup.LoginPath = "/" + route.RawText!.TrimStart('/');
+            endpoints.ServiceProvider.GetRequiredService<IOptionsMonitorCache<CookieAuthenticationOptions>>()
+                .TryRemove(setup.CookieScheme);
+        });
         if (!string.IsNullOrWhiteSpace(options.LoginRateLimitPolicy))
             login.RequireRateLimiting(options.LoginRateLimitPolicy);
 

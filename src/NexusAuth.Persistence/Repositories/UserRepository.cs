@@ -198,6 +198,7 @@ public class UserRepository : EfCoreAggregateRootRepository<User, Guid>, IUserRe
 
         var total = await query.CountAsync(ct);
         var items = await query.OrderByDescending(user => user.CreatedAt)
+            .ThenBy(user => user.Id)
             .Skip((int)Math.Clamp(((long)page - 1) * pageSize, 0, int.MaxValue))
             .Take(pageSize)
             .ToListAsync(ct);

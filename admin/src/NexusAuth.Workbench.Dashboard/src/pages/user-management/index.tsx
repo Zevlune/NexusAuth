@@ -4,6 +4,7 @@ import { Alert, Avatar, Button, Card, Descriptions, Dialog, Drawer, Dropdown, Em
 import { BrowseIcon, DeleteIcon, EditIcon, EllipsisIcon, KeyIcon, PoweroffIcon, RefreshIcon, SearchIcon, UserAddIcon, UserIcon, UsergroupIcon } from 'tdesign-icons-react';
 import { createUser, deleteUser, getUser, getUserPasskeys, getUsers, resetUserPassword, resetUserSecondFactor, revokeUserPasskey, revokeUserTokens, updateUser, updateUserStatus, type CreateManagedUserRequest, type ManagedUser, type ResetManagedUserPasswordRequest, type UpdateManagedUserRequest, type WebAuthnCredentialSummary } from '../../api/user';
 import PageActions from '../../components/page-actions';
+import { createLatestRequest } from '../../utils/latest-request';
 import UserForm, { type UserFormHandle, type UserProfileData, type CreateUserData } from './form';
 import { normalizePhoneNumber } from './validation';
 import './style.less';
@@ -170,8 +171,10 @@ const UserManagementPage = () => {
   const [factorResetReason, setFactorResetReason] = useState('');
   const [factorResetting, setFactorResetting] = useState(false);
   const detailRequestId = useRef(0);
+  const latestRequest = useRef(createLatestRequest());
 
   const fetchData = useCallback(async () => {
+    const isCurrent = latestRequest.current.start();
     try {
       setLoading(true);
       setLoadError(null);
@@ -187,29 +190,39 @@ const UserManagementPage = () => {
       }
 
       const result = await getUsers(filter);
+      if (!isCurrent()) return;
       setSourceData(result.items);
       setTotal(result.total);
       void Promise.all([getUsers({ page: 1, pageSize: 1 }), getUsers({ isActive: true, page: 1, pageSize: 1 }), getUsers({ isActive: false, page: 1, pageSize: 1 })])
-        .then(([all, enabled, disabled]) => setSummary({ total: all.total, enabled: enabled.total, disabled: disabled.total }))
-        .catch(() => setSummary(null));
+        .then(([all, enabled, disabled]) => {
+          if (isCurrent()) setSummary({ total: all.total, enabled: enabled.total, disabled: disabled.total });
+        })
+        .catch(() => { if (isCurrent()) setSummary(null); });
     } catch (error) {
+      if (!isCurrent()) return;
+      setSourceData([]);
+      setTotal(0);
       console.error('Failed to fetch users:', error);
       setLoadError(getRequestErrorMessage(error, '加载用户失败'));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [appliedFilters, current, pageSize]);
 
+  const latestFetchData = useRef(fetchData);
   useEffect(() => {
+    latestFetchData.current = fetchData;
     void fetchData();
+    const tracker = latestRequest.current;
+    return () => tracker.invalidate();
   }, [fetchData]);
 
   useEffect(() => {
     const maxPage = Math.max(1, Math.ceil(total / pageSize));
-    if (current > maxPage) {
+    if (!loading && !loadError && current > maxPage) {
       setCurrent(maxPage);
     }
-  }, [current, pageSize, total]);
+  }, [current, pageSize, total, loading, loadError]);
 
   useEffect(() => {
     const updateTableMaxHeight = () => {
@@ -293,7 +306,7 @@ const UserManagementPage = () => {
       await createUser(request);
       setCreateVisible(false);
       setCreateFormData(defaultCreateFormData);
-      await fetchData();
+      await latestFetchData.current();
       MessagePlugin.success('用户已创建');
     } catch (error) {
       // Do not log the Axios error because its request config may contain the password.
@@ -342,7 +355,7 @@ const UserManagementPage = () => {
       setEditorVisible(false);
       setEditingUser(null);
       setFormData(defaultFormData);
-      await fetchData();
+      await latestFetchData.current();
       MessagePlugin.success('用户资料已更新');
     } catch (error) {
       console.error('Failed to update user:', error);
@@ -357,7 +370,7 @@ const UserManagementPage = () => {
     try {
       setTogglingId(user.id);
       await updateUserStatus(user.id, !user.isActive);
-      await fetchData();
+      await latestFetchData.current();
       MessagePlugin.success(user.isActive ? '用户已禁用' : '用户已启用');
     } catch (error) {
       console.error('Failed to update user status:', error);
@@ -383,7 +396,7 @@ const UserManagementPage = () => {
       setDeleting(true);
       await deleteUser(deleteTarget.id);
       setDeleteTarget(null);
-      await fetchData();
+      await latestFetchData.current();
       MessagePlugin.success('用户已删除');
     } catch (error) {
       MessagePlugin.error(getRequestErrorMessage(error, '删除用户失败'));

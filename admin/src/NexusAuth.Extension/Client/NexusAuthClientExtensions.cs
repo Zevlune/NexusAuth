@@ -111,7 +111,7 @@ public static class NexusAuthClientExtensions
                 options.Cookie.HttpOnly = true; // 禁止脚本读取会话 Cookie。
                 options.Cookie.SameSite = SameSiteMode.Lax; // 允许 Provider 通过顶层 GET 回调携带 Cookie。
                 options.Cookie.SecurePolicy = session.CookieSecurePolicy;
-                options.LoginPath = NexusAuthEndpoints.DefaultPrefix + "/login";
+                options.LoginPath = setup.LoginPath;
                 options.SlidingExpiration = true;
                 options.ExpireTimeSpan = session.Lifetime;
             });

@@ -28,6 +28,13 @@ public sealed class ProviderHostTests : IClassFixture<SyntheticHostWebApplicatio
     }
 
     [Fact]
+    public void Synthetic_host_does_not_open_a_process_wide_log_file()
+    {
+        var root = factory.Services.GetRequiredService<IWebHostEnvironment>().ContentRootPath;
+        Assert.False(Directory.Exists(Path.Combine(root, "logs")));
+    }
+
+    [Fact]
     public async Task Discovery_endpoint_is_available_when_the_real_provider_host_starts()
     {
         using var client = factory.CreateClient();

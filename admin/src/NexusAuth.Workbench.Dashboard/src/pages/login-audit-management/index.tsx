@@ -3,6 +3,7 @@ import type { AxiosError } from 'axios';
 import { Card, Button, Form, Input, MessagePlugin, Pagination, Select, Space, Table, Tag, Tooltip, type TableProps } from 'tdesign-react';
 import { RefreshIcon, SearchIcon } from 'tdesign-icons-react';
 import { getLoginAudits, type LoginAuditLog } from '../../api/login-audit';
+import { createLatestRequest } from '../../utils/latest-request';
 import './style.less';
 
 type FilterState = {
@@ -42,8 +43,10 @@ const LoginAuditManagementPage = () => {
   const [loading, setLoading] = useState(false);
   const [tableMaxHeight, setTableMaxHeight] = useState(() => Math.max(window.innerHeight - 200, 260));
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
+  const latestRequest = useRef(createLatestRequest());
 
   const fetchData = useCallback(async () => {
+    const isCurrent = latestRequest.current.start();
     try {
       setLoading(true);
       const result = await getLoginAudits({
@@ -53,17 +56,25 @@ const LoginAuditManagementPage = () => {
         page: current,
         pageSize,
       });
+      if (!isCurrent()) return;
       setSourceData(result.items);
       setTotal(result.total);
     } catch (error) {
+      if (!isCurrent()) return;
+      setSourceData([]);
+      setTotal(0);
       console.error('Failed to fetch login audits:', error);
       MessagePlugin.error(getRequestErrorMessage(error, '加载登录记录失败'));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [appliedFilters, current, pageSize]);
 
-  useEffect(() => { void fetchData(); }, [fetchData]);
+  useEffect(() => {
+    void fetchData();
+    const tracker = latestRequest.current;
+    return () => tracker.invalidate();
+  }, [fetchData]);
 
   useEffect(() => {
     const updateTableMaxHeight = () => {

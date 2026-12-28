@@ -1,4 +1,5 @@
 import request from './request';
+import { getLoginRequestPath } from '../router/redirect';
 
 export interface UserInfo {
   id: string;
@@ -31,8 +32,8 @@ export const getConfig = (): Promise<ConfigResponse> => {
   return request.get<ConfigResponse>('/auth/config');
 };
 
-export const startLogin = (): Promise<{ authorizeUrl: string }> => {
-  return request.get<{ authorizeUrl: string }>('/auth/login');
+export const startLogin = (redirect?: string | null): Promise<{ authorizeUrl: string }> => {
+  return request.get<{ authorizeUrl: string }>(getLoginRequestPath(redirect));
 };
 
 export const getCurrentUser = (): Promise<LoginResponse> => {

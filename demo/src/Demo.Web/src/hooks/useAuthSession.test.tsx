@@ -250,6 +250,88 @@ describe('useAuthSession', () => {
     expect(current.profilePayload).toBe(defaultProfilePayload)
   })
 
+  it('keeps logout available and reports an uncertain session after a 403', async () => {
+    const alice = { sub: 'alice', preferred_username: 'alice' }
+    await mountWithSession(alice)
+
+    const delayedProfile = deferred<RequestResult<ProfileResponse>>()
+    let profileRequest!: Promise<void>
+    api.getProfile.mockReturnValueOnce(delayedProfile.promise)
+    await act(async () => {
+      profileRequest = current.handleLoadProfile()
+      await Promise.resolve()
+    })
+
+    api.logout.mockResolvedValueOnce({ status: 403, data: { error: 'forbidden' } })
+    await act(async () => {
+      await current.handleLogout()
+    })
+
+    expect(current.authenticated).toBe(true)
+    expect(current.status.type).toBe('error')
+    expect(current.status.message).toContain('会话状态尚未确认')
+    await act(async () => {
+      delayedProfile.resolve(profileResult(alice))
+      await profileRequest
+    })
+    expect(current.profilePayload).toBe(defaultProfilePayload)
+    expect(current.status.type).toBe('error')
+
+    api.logout.mockResolvedValueOnce({ status: 200, data: {} satisfies LogoutResponse })
+    await act(async () => {
+      await current.handleLogout()
+    })
+    expect(current.authenticated).toBe(false)
+    expect(current.status.message).toBe('已退出登录。')
+  })
+
+  it.each([
+    { status: 500, data: { error: 'server_error' } },
+    { status: 500, data: null },
+  ])('reports profile HTTP errors without displaying them as profile data', async (result) => {
+    const alice = { sub: 'alice', preferred_username: 'alice' }
+    await mountWithSession(alice)
+    await loadProfile(result as RequestResult<ProfileResponse>)
+
+    expect(current.authenticated).toBe(true)
+    expect(current.profilePayload).toBe(defaultProfilePayload)
+    expect(current.status.type).toBe('error')
+    expect(current.status.message).toContain('500')
+  })
+
+  it('reports an uncertain session after a logout network error', async () => {
+    await mountWithSession({ sub: 'alice' })
+    api.logout.mockRejectedValueOnce(new Error('network error'))
+
+    await act(async () => {
+      await current.handleLogout()
+    })
+
+    expect(current.authenticated).toBe(true)
+    expect(current.status.type).toBe('error')
+    expect(current.status.message).toContain('会话状态尚未确认')
+  })
+
+  it('ignores a profile error from a superseded request', async () => {
+    const alice = { sub: 'alice' }
+    await mountWithSession(alice)
+    const delayedProfile = deferred<RequestResult<ProfileResponse>>()
+    let profileRequest!: Promise<void>
+    api.getProfile.mockReturnValueOnce(delayedProfile.promise)
+    await act(async () => {
+      profileRequest = current.handleLoadProfile()
+      await Promise.resolve()
+    })
+    await loadProfile(profileResult(alice))
+    await act(async () => {
+      delayedProfile.resolve({ status: 500, data: null })
+      await profileRequest
+    })
+
+    expect(JSON.parse(current.profilePayload).user.sub).toBe('alice')
+    expect(current.status.message).toBe('业务接口调用成功。')
+  })
+
   it('clears the user and ignores profile work still running when logout completes', async () => {
     const alice = { sub: 'alice', preferred_username: 'alice' }
     await mountWithSession(alice)

@@ -356,6 +356,37 @@ public sealed class EmailVerificationCodePostgreSqlTests
     [PostgreSqlTheory]
     [Trait("Category", "PostgreSql")]
     [InlineData(true)]
+    public async Task Periodic_cleanup_counts_expired_events_across_batches_and_sweeps(bool _)
+    {
+        await InstallMigrationTwiceAsync();
+        await using var context = CreateContext();
+        await using var transaction = await context.Database.BeginTransactionAsync();
+        var now = DateTimeOffset.UnixEpoch;
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(UniqueEmail()));
+        await context.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO nexusauth.email_verification_events (email_hash, is_failure, occurred_at)
+            SELECT {hash}, false, {now.AddDays(-2)} FROM generate_series(1, 5)
+            UNION ALL SELECT {hash}, false, {now}
+            """);
+        var cleanup = new AuthenticationDataCleanupRepository(new TestUnitOfWork(context));
+        foreach (var (deleted, remaining) in new[] { (4, 2), (1, 1), (0, 1) })
+        {
+            var result = await cleanup.CleanupAsync(now, now.AddDays(-7), now.AddDays(-180),
+                batchSize: 2, maxBatchesPerType: 2);
+
+            Assert.Equal(deleted, result.EmailVerificationEvents);
+            Assert.Equal(deleted, result.Total);
+            var events = await context.Database.SqlQuery<DateTimeOffset>($"""
+                SELECT occurred_at AS "Value" FROM nexusauth.email_verification_events WHERE email_hash = {hash}
+                """).ToListAsync();
+            Assert.Equal(remaining, events.Count);
+            Assert.Contains(now, events);
+        }
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
     public async Task Periodic_cleanup_removes_only_expired_challenges(bool _)
     {
         await InstallMigrationTwiceAsync();

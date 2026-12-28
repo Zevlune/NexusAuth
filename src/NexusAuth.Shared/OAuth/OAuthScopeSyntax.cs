@@ -5,6 +5,8 @@ namespace NexusAuth.Shared.OAuth;
 /// </summary>
 public static class OAuthScopeSyntax
 {
+    public static bool IsValidToken(string scope) => IsValid(scope) && !scope.Contains(' ');
+
     public static bool IsValid(string? scope)
     {
         if (string.IsNullOrWhiteSpace(scope))

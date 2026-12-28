@@ -9,6 +9,19 @@ public sealed class ApiResourceAudienceTests
     public static IEnumerable<object[]> StandardScopes => OidcScopes.All.Select(scope => new object[] { scope });
 
     [Theory]
+    [InlineData("orders read")]
+    [InlineData(" orders.read")]
+    [InlineData("订单.read")]
+    [InlineData("orders\tread")]
+    [InlineData("orders\"read")]
+    [InlineData("orders\\read")]
+    public void Audience_must_be_one_OAuth_scope_token(string audience)
+    {
+        var error = Assert.Throws<ArgumentException>(() => ApiResource.Create("orders", "Orders", audience));
+        Assert.Equal("audience", error.ParamName);
+    }
+
+    [Theory]
     [MemberData(nameof(StandardScopes))]
     public void Resource_audiences_cannot_use_standard_identity_scopes(string scope)
     {

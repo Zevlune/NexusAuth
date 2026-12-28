@@ -405,7 +405,7 @@ Host 使用 `Luck.Logging.Serilog`，配置节为 `LuckLogging`，默认写入 `
 - 启用共享写入；
 - 每秒刷新。
 
-日志参数在 Host appsettings 的 `LuckLogging` 中配置。
+日志参数在 Host appsettings 的 `LuckLogging` 中配置。`LuckLogging:Enabled` 默认为 `true`。隔离测试宿主将它设为 `false`，使用 ASP.NET Core 默认日志，避免并行宿主共享滚动文件。
 
 ### 3.8 反向代理与客户端 IP
 
@@ -1004,7 +1004,7 @@ User 响应会返回 `ETag`。`PUT`、`PATCH`、`DELETE` 可以带 `If-Match`：
 
 - `If-Match` 为空或 `*` 时，当前实现不做版本比较；
 - 提供了具体 ETag 且不匹配时，返回 `412`；
-- 用户不存在时，更新和删除同样返回 `412`。
+- 用户不存在时，更新和删除返回 `404`，调用方应重新核对用户记录。
 
 ### 7.5 调用示例
 
