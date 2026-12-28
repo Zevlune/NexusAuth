@@ -159,44 +159,55 @@ jobs:
           version: v0.69.3
           severity: HIGH,CRITICAL
           exit-code: '1'
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Push scanned candidate
-        id: push
+      - name: Export scanned image locally
+        id: export
         shell: bash
         run: |
-          candidate="docker.io/$IMAGE:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          docker tag nexusauth-release:scan "$candidate"
-          docker push "$candidate" | tee "$RUNNER_TEMP/image-push.log"
-          digest=$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$RUNNER_TEMP/image-push.log" | tail -n 1)
+          # Both endpoints are local: export the scanned image without rebuilding or pushing it.
+          skopeo copy --digestfile "$RUNNER_TEMP/digest" \
+            docker-daemon:nexusauth-release:scan "oci:$RUNNER_TEMP/image"
+          digest=$(cat "$RUNNER_TEMP/digest")
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo '::error::Could not determine the pushed candidate digest.'
+            echo '::error::Could not determine the scanned image digest.'
             exit 1
           fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Sign image provenance
+        id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-name: docker.io/${{ needs.validate.outputs.image }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-      - name: Verify provenance and promote
+          subject-digest: ${{ steps.export.outputs.digest }}
+          push-to-registry: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Verify and push version once
         shell: bash
         env:
-          DIGEST: ${{ steps.push.outputs.digest }}
+          DIGEST: ${{ steps.export.outputs.digest }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          verify_provenance() {
+            gh attestation verify "$1" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/nexus-auth-release.yml" \
+              --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
+          }
+
+          # Verify the local manifest before publishing anything to Docker Hub.
+          verify_provenance "$RUNNER_TEMP/image/blobs/sha256/${DIGEST#sha256:}"
           status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             "https://hub.docker.com/v2/namespaces/${IMAGE%/*}/repositories/${IMAGE#*/}/tags/$IMAGE_TAG")
           if [[ "$status" != 404 ]]; then
             echo "::error::The tag exists or its availability could not be verified (HTTP $status)."
             exit 1
           fi
-          gh attestation verify "oci://docker.io/$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/nexus-auth-release.yml" \
-            --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
-          docker buildx imagetools create --prefer-index=false --tag "docker.io/$IMAGE:$IMAGE_TAG" "docker.io/$IMAGE@$DIGEST"
-          gh attestation verify "oci://docker.io/$IMAGE:$IMAGE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/nexus-auth-release.yml" \
-            --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
+
+          # The only image push: publish the verified manifest directly under the requested tag.
+          version="docker.io/$IMAGE:$IMAGE_TAG"
+          skopeo copy --preserve-digests "oci:$RUNNER_TEMP/image" "docker://$version"
+
+          # Read-only: check the published tag against the same signed digest.
+          verify_provenance "oci://$version"

@@ -38,8 +38,11 @@ class ReleaseHardeningTests(unittest.TestCase):
         self.assertIn('needs: [validate, checks]', release)
         self.assertIn('environment: image-release', release)
         self.assertIn('permissions: {}', release)
-        self.assertLess(release.index('      - name: Scan image'), release.index('      - name: Push scanned candidate'))
-        self.assertLess(release.index('      - name: Sign image provenance'), release.index('      - name: Verify provenance and promote'))
+        steps = ['Scan image', 'Export scanned image locally', 'Sign image provenance', 'Verify and push version once']
+        positions = [release.index(f'      - name: {step}') for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('push-to-registry: false', release)
+        self.assertNotRegex(release, r'(?m)^\s*push: true|imagetools create|candidate-')
         self.assertIn("exit-code: '1'", release)
 
     def test_manual_release_also_checks_backend_runtimes(self) -> None:
@@ -121,32 +124,65 @@ class ReleaseHardeningTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
-    @unittest.skipUnless(BASH, 'Bash is required to execute the release promotion script')
-    def test_unverified_provenance_cannot_promote_an_image(self) -> None:
-        script = step_script('      - name: Verify provenance and promote\n')
-        with tempfile.TemporaryDirectory() as temp:
-            log = Path(temp) / 'docker.log'
-            env = os.environ | {
-                'GITHUB_REPOSITORY': 'Zevlune/NexusAuth',
-                'GITHUB_SHA': 'a' * 40,
-                'IMAGE': '18790997531/nexusauth',
-                'IMAGE_TAG': '1.2.3',
-                'DIGEST': 'sha256:' + 'b' * 64,
-                'MOCK_LOG': log.as_posix(),
-                'MOCK_STATUS': '404',
+    @unittest.skipUnless(BASH, 'Bash is required to execute the release scripts')
+    def test_only_verified_version_is_pushed_once(self) -> None:
+        export = step_script('      - name: Export scanned image locally', '      - name: Sign image provenance')
+        publish = step_script('      - name: Verify and push version once')
+        mocks = r"""
+            curl() { printf "%s" "$MOCK_STATUS"; }
+            docker() { echo "unexpected docker $*" >> "$MOCK_LOG"; return 1; }
+            skopeo() {
+                echo "skopeo $*" >> "$MOCK_LOG"
+                if [[ "$2" == --digestfile ]]; then
+                    printf '%s' "$DIGEST" > "$3"
+                else
+                    return "$MOCK_PUSH"
+                fi
             }
-            mocks = 'curl() { printf "%s" "$MOCK_STATUS"; }\n' + \
-                'gh() { return "$MOCK_VERIFY"; }\n' + \
-                'docker() { printf "%s\\n" "$*" >> "$MOCK_LOG"; }\n'
-            for verdict, status, expected in (('1', '404', 1), ('0', '200', 1), ('0', '404', 0)):
-                with self.subTest(verdict=verdict, status=status):
+            gh() {
+                echo "verify $3" >> "$MOCK_LOG"
+                if [[ "$3" == oci://* ]]; then return "$MOCK_REMOTE"; fi
+                return "$MOCK_LOCAL"
+            }
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / 'commands'
+            output = Path(temp) / 'outputs'
+            env = os.environ | {
+                'GITHUB_REPOSITORY': 'Zevlune/NexusAuth', 'GITHUB_SHA': 'a' * 40,
+                'IMAGE': 'example/app', 'IMAGE_TAG': '1.2.3', 'DIGEST': 'sha256:' + 'b' * 64,
+                'RUNNER_TEMP': Path(temp).as_posix(), 'GITHUB_OUTPUT': output.as_posix(),
+                'MOCK_LOG': log.as_posix(), 'MOCK_STATUS': '404',
+                'MOCK_LOCAL': '0', 'MOCK_REMOTE': '0', 'MOCK_PUSH': '0',
+            }
+            local = env['RUNNER_TEMP'] + '/image'
+            version = 'docker.io/example/app:1.2.3'
+            commands = [
+                f"skopeo copy --digestfile {env['RUNNER_TEMP']}/digest docker-daemon:nexusauth-release:scan oci:{local}",
+                f"verify {local}/blobs/sha256/{env['DIGEST'][7:]}",
+                f"skopeo copy --preserve-digests oci:{local} docker://{version}",
+                f"verify oci://{version}",
+            ]
+            for changes, count in (
+                ({'DIGEST': 'invalid'}, 1),
+                ({'MOCK_LOCAL': '1'}, 2),
+                ({'MOCK_STATUS': '200'}, 2),
+                ({'MOCK_STATUS': '503'}, 2),
+                ({'MOCK_PUSH': '1'}, 3),
+                ({'MOCK_REMOTE': '1'}, 4),
+                ({}, 4),
+            ):
+                with self.subTest(changes=changes):
+                    log.write_text('')
+                    output.write_text('')
                     result = subprocess.run(
-                        [BASH, '-eo', 'pipefail', '-c', mocks + script],
-                        env=env | {'MOCK_VERIFY': verdict, 'MOCK_STATUS': status},
-                        capture_output=True, text=True, check=False,
+                        [BASH, '-eo', 'pipefail', '-c', mocks + export + '\n' + publish],
+                        env=env | changes, capture_output=True, text=True, check=False,
                     )
-                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                    self.assertEqual(log.exists(), expected == 0)
+                    self.assertEqual(result.returncode, int(bool(changes)), result.stdout + result.stderr)
+                    self.assertEqual(log.read_text().splitlines(), commands[:count])
+                    if not changes:
+                        self.assertEqual(output.read_text().splitlines(), [f"digest={env['DIGEST']}"])
 
 
 if __name__ == '__main__':
