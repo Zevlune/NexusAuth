@@ -69,6 +69,61 @@ class ReleaseHardeningTests(unittest.TestCase):
         self.assertIn('test -x /app/start.sh', dockerfile)
         self.assertIn('USER $APP_UID', dockerfile)
 
+    @unittest.skipUnless(BASH, 'Bash is required to execute the generated start script')
+    def test_release_start_script_controls_coverage_sidecar(self) -> None:
+        generate = step_script(
+            '      - name: Generate Host runtime startup script\n',
+            '      - name: Build image for scanning',
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run([BASH, '-ec', generate], cwd=root, check=True, timeout=10)
+            # Run the generated script against a temporary copy of the image layout.
+            script = (root / 'start.sh').read_text(encoding='utf-8')
+            script = script.replace('/app/', './app/').replace('/opt/coverage-sidecar/', './opt/coverage-sidecar/')
+            default = './opt/coverage-sidecar/Coverage.Sidecar.dll'
+            (root / default).parent.mkdir(parents=True)
+            (root / default).touch()
+            (root / 'custom.dll').touch()
+
+            # Host exit stops the sidecar, so wait for its call to be recorded first.
+            dotnet = root / 'dotnet'
+            dotnet.write_text(r"""#!/bin/sh
+printf '%s\n' "$*"
+if [ "$1" != NexusAuth.Host.dll ]; then
+    touch sidecar.started
+elif [ "$COVERAGE" = true ]; then
+    attempts=0
+    while [ ! -f sidecar.started ]; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -le 100 ] || exit 1
+        sleep 0.02
+    done
+fi
+""", encoding='utf-8')
+            dotnet.chmod(0o755)
+
+            host = 'NexusAuth.Host.dll --urls http://+:8080'
+            cases = (
+                ('true', '', 0, [host, f'{default} --urls http://+:6200']),
+                ('true', 'custom.dll', 0, [host, 'custom.dll --urls http://+:6200']),
+                ('true', 'missing.dll', 1, []),
+                ('false', 'missing.dll', 0, [host]),
+            )
+            for coverage, override, status, calls in cases:
+                with self.subTest(coverage=coverage, override=override):
+                    (root / 'sidecar.started').unlink(missing_ok=True)
+                    env = dict(os.environ, COVERAGE=coverage, SIDECAR_DLL=override)
+                    env['PATH'] = temp + os.pathsep + env['PATH']
+                    result = subprocess.run(
+                        [BASH, '-c', script], cwd=root, env=env,
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertCountEqual(result.stdout.splitlines(), calls)
+                    if status:
+                        self.assertIn("'missing.dll' does not exist", result.stderr)
+
     def test_runtime_pins_include_a_fixed_supported_patch(self) -> None:
         expected_host = (
             '18790997531/dotnet-runtime-coverage:10.0-beta-v1@'
