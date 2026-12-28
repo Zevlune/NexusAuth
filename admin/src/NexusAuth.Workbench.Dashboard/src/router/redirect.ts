@@ -19,3 +19,10 @@ export const getSafeRedirectPath = (redirect: string | null | undefined) => {
 
   return redirect;
 };
+
+export const getLoginRequestPath = (redirect: string | null | undefined) => {
+  const safeRedirect = getSafeRedirectPath(redirect);
+  return safeRedirect
+    ? `/auth/login?${new URLSearchParams({ returnUrl: safeRedirect }).toString()}`
+    : '/auth/login';
+};

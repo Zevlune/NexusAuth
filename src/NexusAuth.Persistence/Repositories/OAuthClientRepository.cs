@@ -1,6 +1,7 @@
 using Luck.EntityFrameworkCore.Repositories;
 using Luck.Framework.UnitOfWorks;
 using Microsoft.EntityFrameworkCore;
+using NexusAuth.Domain.AggregateRoots.ApiResources;
 using NexusAuth.Domain.AggregateRoots.OAuthClients;
 using NexusAuth.Domain.Entities;
 using NexusAuth.Domain.Repositories;
@@ -152,7 +153,14 @@ public class OAuthClientRepository : EfCoreAggregateRootRepository<OAuthClient, 
         if (!string.IsNullOrWhiteSpace(keyword))
         {
             var kw = keyword.Trim();
-            query = query.Where(c => c.ClientId.Contains(kw) || c.ClientName.Contains(kw));
+            var db = _unitOfWork.GetLuckDbContext() as LuckDbContextBase
+                ?? throw new InvalidOperationException("Failed to resolve LuckDbContext.");
+            var matchingClientIds = from link in db.Set<ClientApiResource>()
+                                    join resource in db.Set<ApiResource>() on link.ApiResourceId equals resource.Id
+                                    where resource.Name.Contains(kw)
+                                    select link.ClientId;
+            query = query.Where(c => c.ClientId.Contains(kw) || c.ClientName.Contains(kw)
+                || matchingClientIds.Contains(c.Id));
         }
 
         if (isActive.HasValue)

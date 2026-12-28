@@ -42,6 +42,15 @@ class ReleaseHardeningTests(unittest.TestCase):
         self.assertLess(release.index('      - name: Sign image provenance'), release.index('      - name: Verify provenance and promote'))
         self.assertIn("exit-code: '1'", release)
 
+    def test_manual_release_also_checks_backend_runtimes(self) -> None:
+        ci = WORKFLOW.with_name('pr-ci.yml').read_text(encoding='utf-8')
+        self.assertIn('  workflow_call:', ci)
+        runtime_job = re.split(r'\n  [\w-]+:', ci.split('\n  backend-images:', 1)[1], maxsplit=1)[0]
+        self.assertNotIn('github.event_name', runtime_job)
+        self.assertIn('--list-runtimes', runtime_job)
+        self.assertIn('Microsoft.NETCore.App $expected', runtime_job)
+        self.assertIn('Microsoft.AspNetCore.App $expected', runtime_job)
+
     def test_runtime_pins_include_a_fixed_supported_patch(self) -> None:
         runtime_images = []
         for relative in ('src/NexusAuth.Host/Dockerfile', 'admin/src/NexusAuth.Workbench.Api/Dockerfile'):

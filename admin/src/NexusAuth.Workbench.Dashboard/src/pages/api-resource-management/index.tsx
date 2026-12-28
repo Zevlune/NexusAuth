@@ -15,6 +15,8 @@ import {
   type UpdateApiResourceRequest,
 } from '../../api/api-resource';
 import PageActions from '../../components/page-actions';
+import { createLatestRequest } from '../../utils/latest-request';
+import { isValidAudience } from './validation';
 import './style.less';
 import '../management-card.less';
 
@@ -86,23 +88,31 @@ const ApiResourceManagementPage = () => {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailVisible, setDetailVisible] = useState(false);
   const [detailResource, setDetailResource] = useState<ApiResource | null>(null);
+  const latestRequest = useRef(createLatestRequest());
 
   const fetchData = useCallback(async () => {
+    const isCurrent = latestRequest.current.start();
     try {
       setLoading(true);
       const filter: { keyword?: string; isActive?: boolean; page: number; pageSize: number } = { page: current, pageSize };
       if (appliedFilters.keyword) filter.keyword = appliedFilters.keyword;
       if (appliedFilters.isActive !== '') filter.isActive = appliedFilters.isActive;
       const result = await getApiResources(filter);
+      if (!isCurrent()) return;
       setSourceData(result.items);
       setTotal(result.total);
     } catch (error) {
+      if (!isCurrent()) return;
+      setSourceData([]);
+      setTotal(0);
       console.error('Failed to fetch api resources:', error);
       MessagePlugin.error('加载 API 资源失败');
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [appliedFilters, current, pageSize]);
+
+  const latestFetchData = useRef(fetchData);
 
   const refreshAfterDelete = async () => {
     if (sourceData.length === 1 && current > 1) {
@@ -110,11 +120,14 @@ const ApiResourceManagementPage = () => {
       return;
     }
 
-    await fetchData();
+    await latestFetchData.current();
   };
 
   useEffect(() => {
+    latestFetchData.current = fetchData;
     void fetchData();
+    const tracker = latestRequest.current;
+    return () => tracker.invalidate();
   }, [fetchData]);
 
   useEffect(() => {
@@ -222,7 +235,7 @@ const ApiResourceManagementPage = () => {
     try {
       setTogglingId(row.id);
       await updateApiResourceStatus(row.id, !row.isActive);
-      await fetchData();
+      await latestFetchData.current();
       MessagePlugin.success(row.isActive ? '已禁用 API 资源' : '已启用 API 资源');
     } catch (error) {
       console.error('Failed to toggle api resource status:', error);
@@ -263,7 +276,6 @@ const ApiResourceManagementPage = () => {
       if (editingResource) {
         const request: UpdateApiResourceRequest = {
           displayName: normalizedDisplayName,
-          audience: normalizedAudience,
           description: normalizedDescription || undefined,
           isActive,
         };
@@ -288,7 +300,7 @@ const ApiResourceManagementPage = () => {
     handleCloseDialog();
 
     try {
-      await fetchData();
+      await latestFetchData.current();
       MessagePlugin.success(isEditing ? '更新成功' : '创建成功');
     } catch (error) {
       console.error('Failed to refresh api resources after save:', error);
@@ -394,8 +406,11 @@ const ApiResourceManagementPage = () => {
           <Form.FormItem
             label={audienceLabel}
             name="audience"
-            help="令牌中的 aud 值，全局唯一，创建后不可修改。"
-            rules={[{ required: true, message: '请输入 Audience', type: 'error' }]}
+            help="令牌中的 aud 值，全局唯一，创建后不可修改。请输入单个 OAuth scope，不能包含空格或非 ASCII 字符。"
+            rules={[
+              { required: true, message: '请输入 Audience', type: 'error' },
+              ...(!editingResource ? [{ validator: isValidAudience, message: '请输入有效的单个 OAuth scope，不能包含空格或非 ASCII 字符', type: 'error' as const }] : []),
+            ]}
           >
             <Input
               value={formData.audience}

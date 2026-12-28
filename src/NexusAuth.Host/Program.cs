@@ -32,7 +32,9 @@ foreach (var (variable, key) in new[]
 builder.Configuration.AddInMemoryCollection(secretOverrides);
 if (!string.IsNullOrWhiteSpace(listenUrls))
     builder.WebHost.UseUrls(listenUrls);
-builder.AddLuckSerilog();
+var useLuckLogging = appSettingsConfiguration.GetValue("LuckLogging:Enabled", true);
+if (useLuckLogging)
+    builder.AddLuckSerilog();
 
 try
 {
@@ -60,12 +62,13 @@ try
 
     app.Run();
 }
-catch (Exception exception)
+catch (Exception exception) when (useLuckLogging)
 {
     LoggingExtensions.LogStartupFailure(exception);
     throw;
 }
 finally
 {
-    LoggingExtensions.CloseAndFlush();
+    if (useLuckLogging)
+        LoggingExtensions.CloseAndFlush();
 }

@@ -104,6 +104,7 @@ public sealed class AuthenticationDataCleanupRepository(IUnitOfWork unitOfWork)
             maxBatchesPerType,
             ct);
 
+        var emailVerificationEvents = 0;
         for (var batch = 0; batch < maxBatchesPerType; batch++)
         {
             var deleted = await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
@@ -113,6 +114,7 @@ public sealed class AuthenticationDataCleanupRepository(IUnitOfWork unitOfWork)
                     ORDER BY occurred_at LIMIT {batchSize} FOR UPDATE SKIP LOCKED
                 )
                 """, ct);
+            emailVerificationEvents += deleted;
             if (deleted < batchSize)
                 break;
         }
@@ -127,7 +129,8 @@ public sealed class AuthenticationDataCleanupRepository(IUnitOfWork unitOfWork)
             loginAuditLogs,
             consentRequests,
             authorizationReauthenticationRequests,
-            emailVerificationChallenges);
+            emailVerificationChallenges,
+            emailVerificationEvents);
     }
 
     private static async Task<int> DeleteInBatchesAsync<TEntity>(

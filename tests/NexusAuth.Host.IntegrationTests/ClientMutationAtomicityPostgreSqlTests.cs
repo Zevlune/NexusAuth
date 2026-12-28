@@ -198,6 +198,98 @@ public sealed class ClientMutationAtomicityPostgreSqlTests
         }
     }
 
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task Credential_mutations_roll_back_on_save_or_mapping_failure_and_can_be_retried(
+        bool reset, bool failSecondSave)
+    {
+        var client = OAuthClient.Create($"credential-{Guid.NewGuid():N}", "Credential test",
+            tokenEndpointAuthMethod: OAuthClientAuthenticationMethods.ClientSecretPost);
+        var original = OAuthClientSecret.CreateSharedSecret(client.Id, Guid.NewGuid().ToString("N"));
+        var refresh = RefreshToken.Create(client.ClientId, Guid.NewGuid(), OidcScopes.OpenId).Entity;
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        Task<ClientMutationResultDto> Mutate(ClientService service) => reset
+            ? service.ResetCredentialAsync(client.Id, new GenerateClientCredentialRequest())
+            : service.GenerateCredentialAsync(client.Id, new GenerateClientCredentialRequest());
+
+        await using var db = CreateContext();
+        db.AddRange(client, original, refresh);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        try
+        {
+            var interceptor = failSecondSave ? null : new AssociationCommandFailureInterceptor("SELECT", Guid.Empty);
+            await using (var failed = CreateContext(interceptor))
+            {
+                using var changes = new NexusAuth.Persistence.AdministrativeChanges(failed);
+                var saves = 0;
+                failed.SavingChanges += (_, _) =>
+                {
+                    if (++saves == 2 && failSecondSave)
+                        throw new InvalidOperationException("Second save failed intentionally.");
+                };
+                var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Mutate(CreateService(failed, provider)));
+                Assert.Contains(failSecondSave ? "Second save" : "SELECT", error.Message);
+                Assert.Empty(changes.CommittedSummary);
+            }
+
+            var stored = await db.OAuthClientSecrets.AsNoTracking().SingleAsync(s => s.ClientId == client.Id);
+            Assert.Equal(original.Id, stored.Id);
+            Assert.True(stored.IsActive);
+            Assert.Null((await db.OAuthClients.AsNoTracking().SingleAsync(c => c.Id == client.Id)).AccessTokensInvalidBefore);
+            Assert.False((await db.RefreshTokens.AsNoTracking().SingleAsync(t => t.Id == refresh.Id)).IsRevoked);
+
+            await using var retry = CreateContext();
+            var result = await Mutate(CreateService(retry, provider));
+            var secrets = await db.OAuthClientSecrets.Where(s => s.ClientId == client.Id).ToListAsync();
+            Assert.Equal(2, secrets.Count);
+            Assert.Equal(!reset, secrets.Single(s => s.Id == original.Id).IsActive);
+            Assert.True(secrets.Single(s => s.Id != original.Id).VerifySharedSecret(result.GeneratedCredential!.ClientSecret!));
+            Assert.Equal(reset, (await db.OAuthClients.SingleAsync(c => c.Id == client.Id)).AccessTokensInvalidBefore.HasValue);
+            Assert.Equal(reset, (await db.RefreshTokens.SingleAsync(t => t.Id == refresh.Id)).IsRevoked);
+        }
+        finally
+        {
+            await db.OAuthClients.Where(c => c.Id == client.Id).ExecuteDeleteAsync();
+        }
+    }
+
+    [PostgreSqlTheory]
+    [Trait("Category", "PostgreSql")]
+    [InlineData(true)]
+    public async Task Assigned_resources_are_searchable_by_key_once_and_each_audience_is_usable_as_a_scope(bool _)
+    {
+        await using var context = CreateContext();
+        await using var transaction = await context.Database.BeginTransactionAsync();
+        var key = $"key-{Guid.NewGuid():N}";
+        var first = ApiResource.Create($"{key}-a", "First", $"{key}.read");
+        var second = ApiResource.Create($"{key}-b", "Second", $"https://example.test/{key}");
+        context.AddRange(first, second);
+        await context.SaveChangesAsync();
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        var service = CreateService(context, provider);
+        var created = await service.CreateAsync(new CreateClientRequest(
+            $"search-{Guid.NewGuid():N}", "Searchable client", null, null, null, null,
+            [OAuthGrantTypes.ClientCredentials], false, OAuthClientAuthenticationMethods.ClientSecretPost,
+            false, null, null, [first.Id, second.Id]));
+
+        var page = await service.GetPagedAsync(key, isActive: true, pageSize: 1);
+        Assert.Equal(1, page.Total);
+        Assert.Equal(created.Client.Id, Assert.Single(page.Items).Id);
+        Assert.Empty((await service.GetPagedAsync(key, page: 2, pageSize: 1)).Items);
+        Assert.Empty(await service.GetAllAsync(key, isActive: false));
+        Assert.Equal(created.Client.Id, Assert.Single(await service.GetAllAsync(key)).Id);
+        foreach (var resource in new[] { first, second })
+        {
+            var validation = await service.ValidateScopesAsync(created.Client.ClientId, resource.Audience, false);
+            Assert.True(validation.IsSuccess);
+            Assert.Equal(resource.Audience, validation.NormalizedScope);
+        }
+    }
+
     private static ClientService CreateService(AuthDbContext context, ServiceProvider serviceProvider)
     {
         var unitOfWork = new TestUnitOfWork(context);

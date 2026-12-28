@@ -278,7 +278,7 @@ public class ScimUserService(
                 : property.Name.Equals("phoneNumbers", StringComparison.OrdinalIgnoreCase) ? "phoneNumbers.value"
                 : property.Name;
             var propertyValue = path.EndsWith(".value", StringComparison.Ordinal)
-                ? FirstScimValue(property.Value)
+                ? SingleScimValue(property.Value)
                 : property.Value.Clone();
             input = ApplyPatch(input, new ScimPatchOperation(operation.Op, path, propertyValue));
         }
@@ -286,23 +286,26 @@ public class ScimUserService(
         return input;
     }
 
-    private static JsonElement? FirstScimValue(JsonElement value)
+    private static JsonElement? SingleScimValue(JsonElement value)
     {
         if (value.ValueKind != JsonValueKind.Array)
             throw new ArgumentException("emails and phoneNumbers require an array value.");
+        if (value.GetArrayLength() == 0)
+            return null;
+        if (value.GetArrayLength() != 1 || value[0].ValueKind != JsonValueKind.Object)
+            throw new ArgumentException("emails and phoneNumbers support only one value object.");
 
-        JsonElement? first = null;
-        foreach (var item in value.EnumerateArray())
+        JsonElement? result = null;
+        foreach (var property in value[0].EnumerateObject())
         {
-            if (item.ValueKind != JsonValueKind.Object)
-                throw new ArgumentException("emails and phoneNumbers items must be objects.");
-            if (!item.TryGetProperty("value", out var itemValue))
+            if (!property.Name.Equals("value", StringComparison.OrdinalIgnoreCase))
                 continue;
-            first ??= itemValue.Clone();
-            if (item.TryGetProperty("primary", out var primary) && primary.ValueKind == JsonValueKind.True)
-                return itemValue.Clone();
+            if (result is not null || property.Value.ValueKind != JsonValueKind.String
+                || string.IsNullOrWhiteSpace(property.Value.GetString()))
+                throw new ArgumentException("Expected one non-empty string for the value attribute.");
+            result = property.Value;
         }
-        return first;
+        return result ?? throw new ArgumentException("Missing value attribute in emails or phoneNumbers.");
     }
 
     private static bool BooleanValue(JsonElement? value)

@@ -24,7 +24,7 @@ public sealed class NexusAuthClientOptions
     /// <summary>完整回调地址；其路径即标准 OIDC 中间件拦截的 CallbackPath。</summary>
     public string RedirectUri { get; set; } = string.Empty;
 
-    /// <summary>Provider 登出后的返回地址；未设置 FrontendUri 时也作为前端根地址。</summary>
+    /// <summary>Provider 登出后的返回地址；未设置前端根地址时使用其不含查询和锚点的地址。</summary>
     public string PostLogoutRedirectUri { get; set; } = string.Empty;
 
     /// <summary>以空格分隔的 scope；会话刷新依赖 offline_access。</summary>
@@ -63,8 +63,9 @@ public sealed class NexusAuthClientOptions
     /// <summary>Data Protection 密钥环的持久化方式。</summary>
     public NexusAuthDataProtectionOptions DataProtection { get; set; } = new();
 
-    internal string FrontendBaseUri =>
-        (string.IsNullOrWhiteSpace(Frontend.BaseUri) ? PostLogoutRedirectUri : Frontend.BaseUri).TrimEnd('/');
+    internal string FrontendBaseUri => new Uri(
+        string.IsNullOrWhiteSpace(Frontend.BaseUri) ? PostLogoutRedirectUri : Frontend.BaseUri)
+        .GetLeftPart(UriPartial.Path).TrimEnd('/');
 
     internal void Normalize()
     {
@@ -137,7 +138,7 @@ public sealed class NexusAuthSessionOptions
 /// <summary>前端（SPA）地址约定。</summary>
 public sealed class NexusAuthFrontendOptions
 {
-    /// <summary>前端根地址；为空时使用 PostLogoutRedirectUri。</summary>
+    /// <summary>前端根地址，忽略查询和锚点；为空时使用 PostLogoutRedirectUri。</summary>
     public string BaseUri { get; set; } = string.Empty;
 
     /// <summary>登录完成后返回的前端路由。</summary>

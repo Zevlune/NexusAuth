@@ -54,11 +54,11 @@ app.MapNexusAuthEndpoints(); // /api/auth/config、login、logout、me
 前端流程：
 
 1. `GET /api/auth/login` 返回 `{ authorizeUrl }`，前端 `window.location = authorizeUrl`。可带 `?returnUrl=/some/page`，只接受站内路径。
-2. NexusAuth.Host 回调 `RedirectUri`（默认 `/signin-oidc`，由 OIDC 中间件处理），成功后写入会话 Cookie 并跳回 `Frontend:BaseUri + Frontend:CallbackPath`（默认 `PostLogoutRedirectUri` + `/auth/callback`）。
+2. NexusAuth.Host 回调 `RedirectUri`（默认 `/signin-oidc`，由 OIDC 中间件处理）。成功后写入会话 Cookie，在前端基址下跳回有效的 `returnUrl` 或 `Frontend:CallbackPath`（默认 `/auth/callback`）。构建前端基址时保留子路径，去掉查询参数和锚点，原始登出回调地址保持不变。
 3. 失败时跳到 `{前端}/login?error=invalid_callback|token_exchange_failed`；Provider 拒绝（例如 `access_denied`）跳到 `{Authority}/oauth/error`。
 4. `GET /api/auth/me` 查询登录状态，`POST /api/auth/logout` 返回 `{ logoutUrl }`，前端跳转以结束 Provider 会话。
 
-服务端渲染应用可让登录接口直接 302：`app.MapNexusAuthEndpoints(configure: o => o.LoginResponse = NexusAuthLoginResponse.Redirect)`。
+服务端渲染应用可用 `app.MapNexusAuthEndpoints(configure: o => o.LoginResponse = NexusAuthLoginResponse.Redirect)` 让登录接口直接返回 302。映射自定义前缀时，Cookie 登录跳转使用同一前缀下的 `/login`。
 
 ## 配置项
 
