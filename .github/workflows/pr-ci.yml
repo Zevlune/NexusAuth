@@ -127,6 +127,22 @@ jobs:
 
           app_pid=""
 
+          # Path-mapped configuration replaces the image file after build. Check
+          # readability as the non-root runtime user before starting .NET.
+          check_config_readability() {
+            environment_name="${ASPNETCORE_ENVIRONMENT:-Production}"
+            for config in "/app/appsettings.json" "/app/appsettings.${environment_name}.json"; do
+              if [ -e "$config" ] && [ ! -r "$config" ]; then
+                echo "Configuration file '$config' is not readable by the container user." >&2
+                id >&2 || true
+                ls -ln "$config" >&2 || true
+                echo "Set the mapped file owner/group for APP_UID (usually 1654) or use mode 0440/0640; :ro only disables writes." >&2
+                exit 1
+              fi
+            done
+          }
+          check_config_readability
+
           # Forward container stop signals to the background .NET process.
           stop_app() {
             [ -z "$app_pid" ] || kill "$app_pid" 2>/dev/null || true

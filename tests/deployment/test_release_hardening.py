@@ -51,6 +51,21 @@ class ReleaseHardeningTests(unittest.TestCase):
         self.assertIn('Microsoft.NETCore.App $expected', runtime_job)
         self.assertIn('Microsoft.AspNetCore.App $expected', runtime_job)
 
+    def test_host_startup_scripts_check_mapped_config_permissions(self) -> None:
+        for relative in ('.github/workflows/pr-ci.yml', '.github/workflows/nexus-auth-release.yml'):
+            workflow = (ROOT / relative).read_text(encoding='utf-8')
+            with self.subTest(workflow=relative):
+                self.assertIn('check_config_readability()', workflow)
+                self.assertIn('"/app/appsettings.json"', workflow)
+                self.assertIn('"/app/appsettings.${environment_name}.json"', workflow)
+                self.assertIn('[ ! -r "$config" ]', workflow)
+                self.assertIn('chmod 0555 start.sh', workflow)
+
+        dockerfile = (ROOT / 'src/NexusAuth.Host/Dockerfile').read_text(encoding='utf-8')
+        self.assertIn('RUN chmod 0555 /app/start.sh', dockerfile)
+        self.assertIn('test -x /app/start.sh', dockerfile)
+        self.assertIn('USER $APP_UID', dockerfile)
+
     def test_runtime_pins_include_a_fixed_supported_patch(self) -> None:
         expected_host = (
             '18790997531/dotnet-runtime-coverage:10.0-beta-v1@'

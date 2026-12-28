@@ -9,6 +9,8 @@
 3. 在私有环境或 Compose 项目 `.env` 中显式设置 `NEXUSAUTH_HOST_IMAGE`、`NEXUSAUTH_WORKBENCH_API_IMAGE`、`NEXUSAUTH_WORKBENCH_DASHBOARD_IMAGE`。生产应使用带摘要的引用，例如 `registry.example.com/nexusauth-host@sha256:<digest>`；本地验证可使用固定版本标签，不要使用 `latest`。
 4. 将签名 PFX/P12 文件放到 `signing/nexusauth-signing.pfx`，并确保容器运行用户 UID/GID `1654` 对只读挂载的 `/run/secrets/nexusauth-signing.pfx` 有读权限。证书口令只放在私有 `sso.appsettings.json` 或受控密钥注入中。
 
+路径映射的 `sso.appsettings.json` 也必须对容器 UID/GID `1654:1654` 可读。建议在平台的映射权限中设置 `uid=1654`、`gid=1654`、`mode=0440` 或 `0640`。`ro` 只表示容器不能写入，不会自动增加读取权限；不要把文件映射成 root 独占的 `0600`。镜像构建阶段的 `chown` 无法修改容器启动后才挂载的文件。
+
 ## TLS 与可信代理
 
 Compose 创建两个内部代理网络，默认子网与示例配置保持一致：

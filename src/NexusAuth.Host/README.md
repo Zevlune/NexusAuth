@@ -250,7 +250,7 @@ ASPNETCORE_ENVIRONMENT=Production ASPNETCORE_URLS=http://127.0.0.1:5100 \
   dotnet NexusAuth.Host.dll
 ```
 
-确认发布目录包含实际 `appsettings.Production.json`。容器可只读挂载为 `/app/appsettings.Production.json`，并挂载签名文件；也可参考 [`deploy/direct/sso.appsettings.example.json`](../../deploy/direct/sso.appsettings.example.json) 与 [`deploy/direct/compose.yml`](../../deploy/direct/compose.yml)，该部署模板挂载的是 `/app/appsettings.json`。代理后部署还需按第 6 节配置可信转发头。
+确认发布目录包含实际 `appsettings.Production.json`。容器可只读挂载为 `/app/appsettings.Production.json`，并挂载签名文件；也可参考 [`deploy/direct/sso.appsettings.example.json`](../../deploy/direct/sso.appsettings.example.json) 与 [`deploy/direct/compose.yml`](../../deploy/direct/compose.yml)，该部署模板挂载的是 `/app/appsettings.json`。路径映射文件必须对非 root 容器用户 UID/GID `1654:1654` 可读，建议使用 `0440` 或 `0640`；`ro` 不等于可读权限。代理后部署还需按第 6 节配置可信转发头。
 
 数据库密码、签名密码、SMTP 授权码和管理员初始密码保存在受权限控制的部署 JSON 中，不要提交真实凭证。签名文件和 Data Protection key ring 都应持久化。
 

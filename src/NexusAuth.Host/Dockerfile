@@ -31,6 +31,7 @@ COPY --from=build --chown=$APP_UID:$APP_UID /app/publish .
 COPY deploy.toml /app/deploy.toml
 COPY start.sh /app/start.sh
 RUN chmod 0555 /app/start.sh \
+    && test -x /app/start.sh \
     && mkdir -p /app/App_Data /app/logs /home/app/.aspnet/DataProtection-Keys \
     && chown -R "$APP_UID:$APP_UID" /app /home/app
 
