@@ -12,17 +12,19 @@
 
 ```mermaid
 flowchart TD
-    A["GitHub Actions · Run workflow"] --> H["Host"]
-    A --> W["Workbench API"]
-    A --> D["Dashboard"]
+    A["打开 GitHub Actions"] --> Project{"要构建哪个项目？"}
+    Project --> H["Host"]
+    Project --> W["Workbench API"]
+    Project --> D["Dashboard"]
     H -->|target: host| R["nexus-auth-release.yml"]
     W -->|target: api| R
     D -->|target: dashboard| R
     R --> V{"main、版本号和目标配置有效？"}
-    V -->|否| Stop["停止发布"]
-    V -->|是| CI["共享 PR CI · 验证两个后端及其他检查"]
-    CI -->|失败| Stop
-    CI -->|通过| T{"按 target 选择发布文件"}
+    V -->|否| Stop(["停止发布"])
+    V -->|是| RunCI["执行共享 PR CI<br/>验证两个后端及其他检查"]
+    RunCI --> CiCheck{"CI 检查是否通过？"}
+    CiCheck -->|否| Stop
+    CiCheck -->|是| T{"target 的值是什么？"}
     T -->|host| HF["HOST_DOCKERFILE"]
     T -->|api| WF["WORKBENCH_API_DOCKERFILE"]
     T -->|dashboard| DF["仓库中的 Dashboard Dockerfile"]
@@ -31,9 +33,10 @@ flowchart TD
     HS --> B["只构建本次选中的发布镜像"]
     WS --> B
     DF --> B
-    B --> S["漏洞扫描、签名与验证"]
-    S -->|通过| P["向 Docker Hub 推送一次版本标签"]
-    S -->|失败| Stop
+    B --> Scan["执行漏洞扫描、签名与验证"]
+    Scan --> ScanCheck{"扫描与签名验证是否通过？"}
+    ScanCheck -->|否| Stop
+    ScanCheck -->|是| P["向 Docker Hub 推送一次版本标签"]
 ```
 
 [共享发布工作流](../.github/workflows/nexus-auth-release.yml)负责构建和推送。下面的采集流程从**部署并启动 Host 容器后**开始。[PR CI](../.github/workflows/pr-ci.yml) 构建 Host 测试镜像时固定使用 `coverage=false`，不会采集部署环境的业务覆盖率。
@@ -45,7 +48,7 @@ flowchart TD
     Boot["Host 容器执行 /app/start.sh"] --> Flag{"COVERAGE 为 true？"}
     Flag -->|否| App["默认仅启动 NexusAuth.Host.dll · 8080"]
     Flag -->|是| Check{"Sidecar DLL 存在？"}
-    Check -->|否| Fail["启动失败，查看容器日志"]
+    Check -->|否| Fail(["启动失败，查看容器日志"])
     Check -->|是| Both["启动 Coverage.Sidecar.dll · 6200<br/>启动 NexusAuth.Host.dll · 8080"]
     Both --> Ready{"Host 已加入采集会话<br/>且快照目录可写？"}
     Ready -->|否| Fix["补齐会话和目录权限后再采集"]
@@ -53,8 +56,9 @@ flowchart TD
     Test --> Trigger["采集客户端向 Sidecar 发送 POST /coverage"]
     Trigger --> Snap["dotnet-coverage snapshot<br/>生成 Cobertura XML"]
     Snap --> Upload["Sidecar 将快照上传到请求指定的 uploadUrl"]
-    Upload -->|成功| Done["返回结果，清理已上传的快照"]
-    Upload -->|失败| Log["检查 Sidecar 日志及保留的快照"]
+    Upload --> UploadCheck{"上传是否成功？"}
+    UploadCheck -->|是| Done["返回结果，清理已上传的快照"]
+    UploadCheck -->|否| Log["检查 Sidecar 日志及保留的快照"]
 ```
 
 **启动 Sidecar 不等于已开始采集。** [Host Dockerfile](../src/NexusAuth.Host/Dockerfile) 将构建参数 `coverage` 写入环境变量 `COVERAGE`。当前启动脚本直接运行 Host，没有创建 `dotnet-coverage` 会话。部署环境需要另行为 Host 建立与 Sidecar 匹配的采集会话，使用 Cobertura 格式，并让容器用户能写入 `/coverage/snapshots`。
@@ -76,7 +80,8 @@ flowchart TD
 两份 .NET 仓库文件 [Host Dockerfile](../src/NexusAuth.Host/Dockerfile) 和 [Workbench API Dockerfile](../admin/src/NexusAuth.Workbench.Api/Dockerfile) 只作为变量底稿和本地 Compose 的构建输入，CI 不会在变量缺失时回退使用。在仓库的 `Settings → Secrets and variables → Actions → Variables` 中配置 `HOST_DOCKERFILE` 和 `WORKBENCH_API_DOCKERFILE`，值为对应 Dockerfile 全文，保留换行，不要加外层引号、代码围栏或 Base64 编码。单个变量上限为 48 KB；变量仅限可信人员维护，内容中不要放密钥。
 
 - **失败与阻断**：变量未设置、为空或只有空白字符时，对应的 `host` 或 `api` 手动发布会在 `validate` 阶段提前停止。所有发布共用 PR CI 检查 Host 和 Workbench API 两个后端镜像，任一变量缺失都会阻止 Host、API 和 Dashboard 发布。
-- **摘要与构建约定**：每个 `FROM` 都必须固定 SHA-256 摘要。Workbench API 的 ASP.NET 运行镜像须保留精确补丁号，例如 `mcr.microsoft.com/dotnet/aspnet:10.0.16@sha256:...`。两个后端都使用非 root 用户。仅 Host 保留 `coverage` 构建参数、`/app/start.sh` 和 `/app/deploy.toml`；API 使用正常的 `dotnet` 入口。Host 和 API 发布任务会分别核对变量内容摘要与前置检查摘要，不一致时停止发布。
+- **基础镜像版本**：在两个后端的 Actions 变量里，`FROM` 可以只写版本标签，无需手填 `@sha256:…`。例如 SDK 用 `mcr.microsoft.com/dotnet/sdk:10.0.405`，Host 运行镜像用 `18790997531/dotnet-runtime-coverage:10.0-rc1`。Workbench API 的 ASP.NET 运行镜像须指定完整补丁版本，如 `mcr.microsoft.com/dotnet/aspnet:10.0.16`，CI 会核对容器实际安装的版本。
+- **构建约定**：两个后端都使用非 root 用户。仅 Host 保留 `coverage` 构建参数、`/app/start.sh` 和 `/app/deploy.toml`；API 使用正常的 `dotnet` 入口。CI 自动计算 Dockerfile 全文的摘要，发布时若变量内容发生变化则停止。这个校验只检查文件内容，不能防止同一标签被上游改指另一份镜像。
 - **恢复与重新运行**：变量丢失或摘要不一致时，用对应的 [Host 底稿](../src/NexusAuth.Host/Dockerfile) 或 [Workbench API 底稿](../admin/src/NexusAuth.Workbench.Api/Dockerfile) 全文恢复变量，保存后重新运行失败的工作流。更新变量后重新运行对应的发布工作流（包含 PR CI），再部署新镜像；现有容器不会自动更新。
 
 ## 验证发布镜像
@@ -98,4 +103,4 @@ docker pull "docker.io/$image@$digest"
 
 Workbench API 和 Dashboard 使用各自镜像名及其发布记录中的摘要。不要只凭标签或签名存在判断成功，验证命令必须返回成功。仓库访问、身份验证或证明不可用时按验证失败处理。
 
-Host 与 Workbench API 的构建镜像和运行镜像使用带版本标签的 SHA-256 摘要固定。当前 AMD64 配置分别声明 SDK `10.0.405` 及 ASP.NET Core / .NET `10.0.16`。维护者更新时，应从官方注册表核对目标平台镜像清单、镜像配置中的版本和摘要，一起更新版本标签及摘要，在隔离环境执行构建、集成测试和漏洞扫描。后续安全补丁按同样流程更新，不能让浮动标签自动改变构建输入。
+仓库中的 Host 和 Workbench API 底稿仍用版本标签和摘要固定基础镜像。需要复现相同构建输入时，可在 Actions 变量中保留这类引用；升级时一起更新标签和摘要。无论基础镜像如何引用，发布流程都会自动为最终镜像生成并验证来源证明。
