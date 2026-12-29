@@ -16,6 +16,7 @@ Host 的应用配置从 `appsettings.json` 和 `appsettings.{环境}.json` 读�
 - **提供统一登录、接入业务系统或调用身份协议**：阅读 [Host 使用手册](document/NexusAuth.Host使用手册.md)，按“独立启动 → 配置 → 协议接入”的顺序操作。
 - **管理用户、客户端、API 资源或审计数据**：阅读 [Workbench 使用手册](document/Workbench使用手册.md)，将 Workbench API 和 Dashboard 作为一套启动和配置。
 - **阅读协议细节**：查看 [OAuth/OIDC 协议设计](document/11-OAuth-OIDC协议设计.md)。
+- **查看构建与覆盖率采集流程**：阅读 [镜像构建与覆盖率采集](document/container-release-verification.md#镜像构建与覆盖率采集)。
 
 ## 安全默认值与本地运行
 
