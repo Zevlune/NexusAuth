@@ -80,7 +80,8 @@ flowchart TD
 两份 .NET 仓库文件 [Host Dockerfile](../src/NexusAuth.Host/Dockerfile) 和 [Workbench API Dockerfile](../admin/src/NexusAuth.Workbench.Api/Dockerfile) 只作为变量底稿和本地 Compose 的构建输入，CI 不会在变量缺失时回退使用。在仓库的 `Settings → Secrets and variables → Actions → Variables` 中配置 `HOST_DOCKERFILE` 和 `WORKBENCH_API_DOCKERFILE`，值为对应 Dockerfile 全文，保留换行，不要加外层引号、代码围栏或 Base64 编码。单个变量上限为 48 KB；变量仅限可信人员维护，内容中不要放密钥。
 
 - **失败与阻断**：变量未设置、为空或只有空白字符时，对应的 `host` 或 `api` 手动发布会在 `validate` 阶段提前停止。所有发布共用 PR CI 检查 Host 和 Workbench API 两个后端镜像，任一变量缺失都会阻止 Host、API 和 Dashboard 发布。
-- **摘要与构建约定**：每个 `FROM` 都必须固定 SHA-256 摘要。Workbench API 的 ASP.NET 运行镜像须保留精确补丁号，例如 `mcr.microsoft.com/dotnet/aspnet:10.0.16@sha256:...`。两个后端都使用非 root 用户。仅 Host 保留 `coverage` 构建参数、`/app/start.sh` 和 `/app/deploy.toml`；API 使用正常的 `dotnet` 入口。Host 和 API 发布任务会分别核对变量内容摘要与前置检查摘要，不一致时停止发布。
+- **基础镜像版本**：在两个后端的 Actions 变量里，`FROM` 可以只写版本标签，无需手填 `@sha256:…`。例如 SDK 用 `mcr.microsoft.com/dotnet/sdk:10.0.405`，Host 运行镜像用 `18790997531/dotnet-runtime-coverage:10.0-rc1`。Workbench API 的 ASP.NET 运行镜像须指定完整补丁版本，如 `mcr.microsoft.com/dotnet/aspnet:10.0.16`，CI 会核对容器实际安装的版本。
+- **构建约定**：两个后端都使用非 root 用户。仅 Host 保留 `coverage` 构建参数、`/app/start.sh` 和 `/app/deploy.toml`；API 使用正常的 `dotnet` 入口。CI 自动计算 Dockerfile 全文的摘要，发布时若变量内容发生变化则停止。这个校验只检查文件内容，不能防止同一标签被上游改指另一份镜像。
 - **恢复与重新运行**：变量丢失或摘要不一致时，用对应的 [Host 底稿](../src/NexusAuth.Host/Dockerfile) 或 [Workbench API 底稿](../admin/src/NexusAuth.Workbench.Api/Dockerfile) 全文恢复变量，保存后重新运行失败的工作流。更新变量后重新运行对应的发布工作流（包含 PR CI），再部署新镜像；现有容器不会自动更新。
 
 ## 验证发布镜像
@@ -102,4 +103,4 @@ docker pull "docker.io/$image@$digest"
 
 Workbench API 和 Dashboard 使用各自镜像名及其发布记录中的摘要。不要只凭标签或签名存在判断成功，验证命令必须返回成功。仓库访问、身份验证或证明不可用时按验证失败处理。
 
-Host 与 Workbench API 的构建镜像和运行镜像使用带版本标签的 SHA-256 摘要固定。当前 AMD64 配置分别声明 SDK `10.0.405` 及 ASP.NET Core / .NET `10.0.16`。维护者更新时，应从官方注册表核对目标平台镜像清单、镜像配置中的版本和摘要，一起更新版本标签及摘要，在隔离环境执行构建、集成测试和漏洞扫描。后续安全补丁按同样流程更新，不能让浮动标签自动改变构建输入。
+仓库中的 Host 和 Workbench API 底稿仍用版本标签和摘要固定基础镜像。需要复现相同构建输入时，可在 Actions 变量中保留这类引用；升级时一起更新标签和摘要。无论基础镜像如何引用，发布流程都会自动为最终镜像生成并验证来源证明。

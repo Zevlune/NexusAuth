@@ -59,6 +59,9 @@ class ReleaseHardeningTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=10,
             )
 
+        def read_outputs():
+            return dict(line.split('=', 1) for line in output.read_text().splitlines())
+
         # Even a matching release digest must not allow fallback to the tracked file.
         for settings in (
             {},
@@ -75,10 +78,12 @@ class ReleaseHardeningTests(unittest.TestCase):
 
         result = render(**{variable: custom.replace('\n', '\r\n')})
         self.assertEqual(result.returncode, 0, result.stderr)
-        values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        values = read_outputs()
         self.assertEqual(Path(values['file']).read_bytes(), custom.encode())
         self.assertEqual(values['sha256'], hashlib.sha256(custom.encode()).hexdigest())
         self.assertNotIn('sentinel', result.stdout + result.stderr)
+        if target == 'api':
+            self.assertEqual(values.get('aspnet_version'), '10.0.16')
 
         digest = values['sha256']
         self.assertEqual(render(**{variable: custom}, EXPECTED_SHA256=digest).returncode, 0)
@@ -90,6 +95,46 @@ class ReleaseHardeningTests(unittest.TestCase):
         ):
             self.assertNotEqual(render(**settings).returncode, 0)
             self.assertEqual(output.read_text(), '')
+
+        without_digest = re.sub(r'@sha256:[0-9a-f]{64}', '', template)
+        self.assertNotEqual(without_digest, template)
+        result = render(**{variable: without_digest})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        preview = read_outputs()
+        preview_bytes = Path(preview['file']).read_bytes()
+        self.assertEqual(preview_bytes, without_digest.encode())
+        self.assertEqual(preview['sha256'], hashlib.sha256(without_digest.encode()).hexdigest())
+
+        result = render(**{variable: without_digest}, EXPECTED_SHA256=preview['sha256'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        released = read_outputs()
+        self.assertEqual(Path(released['file']).read_bytes(), preview_bytes)
+        self.assertEqual(released['sha256'], preview['sha256'])
+        if target == 'api':
+            self.assertEqual(preview.get('aspnet_version'), '10.0.16')
+            self.assertEqual(released.get('aspnet_version'), '10.0.16')
+
+        for image in (
+            'FROM mcr.microsoft.com/dotnet/sdk\n',
+            'FROM registry:5000/path\n',
+            'FROM mcr.microsoft.com/dotnet/aspnet:10.0.16@sha256:abc\n',
+            'FROM mcr.microsoft.com/dotnet/aspnet:10.0.16@sha256:' + 'g' * 64 + '\n',
+        ):
+            with self.subTest(image=image):
+                self.assertNotEqual(render(**{variable: image + template}).returncode, 0)
+                self.assertEqual(output.read_text(), '')
+
+        if target == 'api':
+            for source in (template, without_digest):
+                for version in ('10.0', '10'):
+                    incomplete = source.replace(
+                        'mcr.microsoft.com/dotnet/aspnet:10.0.16',
+                        f'mcr.microsoft.com/dotnet/aspnet:{version}',
+                    )
+                    self.assertNotEqual(incomplete, source)
+                    with self.subTest(version=version, pinned='@sha256:' in source):
+                        self.assertNotEqual(render(**{variable: incomplete}).returncode, 0)
+                        self.assertEqual(output.read_text(), '')
         return values['file']
 
     def test_actions_are_pinned_and_checks_precede_publish(self) -> None:

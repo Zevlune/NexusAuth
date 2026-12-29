@@ -196,11 +196,11 @@ jobs:
         shell: bash
         env:
           API_FILE: ${{ steps.api_dockerfile.outputs.file }}
+          expected: ${{ steps.api_dockerfile.outputs.aspnet_version }}
         run: |
           # API 使用自己的 ASP.NET 镜像，核对实际安装的运行时与指定的补丁版本。
-          expected=$(sed -n 's|^FROM mcr.microsoft.com/dotnet/aspnet:\([^@]*\)@sha256:.*|\1|p' "$API_FILE")
           [[ "$expected" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            echo '::error::WORKBENCH_API_DOCKERFILE 必须指定 ASP.NET 运行时的完整补丁版本和摘要。'
+            echo '::error::WORKBENCH_API_DOCKERFILE 必须指定 ASP.NET 运行时的完整补丁版本。'
             exit 1
           }
           docker build -f "$API_FILE" -t nexusauth-api:ci .
