@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '新版本号：仅限 X.Y.Z 或 X.Y.Z-rc（如 1.0.0、1.0.0-rc），数字无前导零，最长 128 字符'
+        description: '新版本号：如 2.0.0、2.0.0-rc 或 2.0.0-rc-110。前三段无前导零，RC 序号为 1～4 位数字，总长最多 128 字符'
         required: true
         type: string
       coverage:
