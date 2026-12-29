@@ -1,7 +1,9 @@
+import hashlib
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -26,6 +28,56 @@ def step_script(start: str, end: str | None = None) -> str:
 
 
 class ReleaseHardeningTests(unittest.TestCase):
+    def test_host_dockerfile_requires_variable_and_matching_release_digest(self) -> None:
+        template = (ROOT / 'src/NexusAuth.Host/Dockerfile').read_text(encoding='utf-8')
+        prepare = ROOT / '.github/scripts/prepare-host-dockerfile.py'
+        # The runner must treat shell substitutions and Docker variables as literal text.
+        custom = template + 'LABEL note="$(echo sentinel) $APP_UID ${coverage}"\n'
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / 'outputs'
+            env = dict(os.environ, RUNNER_TEMP=temp, GITHUB_OUTPUT=str(output))
+            env.pop('HOST_DOCKERFILE', None)
+            env.pop('EXPECTED_SHA256', None)
+
+            def render(**settings):
+                output.write_text('', encoding='utf-8')
+                return subprocess.run(
+                    [sys.executable, str(prepare)], cwd=ROOT, env=env | settings,
+                    capture_output=True, text=True, timeout=10,
+                )
+
+            # Even a matching release digest must not allow fallback to the tracked file.
+            for settings in (
+                {},
+                {'HOST_DOCKERFILE': ''},
+                {'HOST_DOCKERFILE': ' \t\r\n '},
+                {'EXPECTED_SHA256': hashlib.sha256(template.encode()).hexdigest()},
+            ):
+                with self.subTest(settings=settings):
+                    result = render(**settings)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('HOST_DOCKERFILE', result.stderr)
+                    self.assertEqual(output.read_text(), '')
+                    self.assertEqual(list(Path(temp).iterdir()), [output])
+
+            result = render(HOST_DOCKERFILE=custom.replace('\n', '\r\n'))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+            self.assertEqual(Path(values['file']).read_bytes(), custom.encode())
+            self.assertEqual(values['sha256'], hashlib.sha256(custom.encode()).hexdigest())
+            self.assertNotIn('sentinel', result.stdout + result.stderr)
+
+            digest = values['sha256']
+            self.assertEqual(render(HOST_DOCKERFILE=custom, EXPECTED_SHA256=digest).returncode, 0)
+            for settings in (
+                {'HOST_DOCKERFILE': 'not a Dockerfile'},
+                {'HOST_DOCKERFILE': 'FROM unpinned:latest\n' + template},
+                {'HOST_DOCKERFILE': template, 'EXPECTED_SHA256': digest},
+                {'HOST_DOCKERFILE': custom, 'EXPECTED_SHA256': ''},
+            ):
+                self.assertNotEqual(render(**settings).returncode, 0)
+                self.assertEqual(output.read_text(), '')
+
     def test_actions_are_pinned_and_checks_precede_publish(self) -> None:
         workflows = list((ROOT / '.github/workflows').glob('*.yml'))
         for workflow in workflows:
@@ -159,11 +211,16 @@ fi
                 'GITHUB_REF': 'refs/heads/main',
                 'GITHUB_OUTPUT': (Path(temp) / 'outputs').as_posix(),
                 'TARGET': 'host',
+                'HOST_DOCKERFILE': (ROOT / 'src/NexusAuth.Host/Dockerfile').read_text(encoding='utf-8'),
                 'IMAGE_TAG': '1.2.3',
                 'MOCK_STATUS': '404',
             }
             for changes, expected in (
                 ({}, 0),
+                ({'HOST_DOCKERFILE': ''}, 1),
+                ({'HOST_DOCKERFILE': ' \t\r\n'}, 1),
+                ({'TARGET': 'api', 'HOST_DOCKERFILE': ''}, 0),
+                ({'TARGET': 'dashboard', 'HOST_DOCKERFILE': ''}, 0),
                 ({'GITHUB_REF': 'refs/heads/feature'}, 1),
                 ({'GITHUB_REPOSITORY': 'other/repository'}, 1),
                 ({'IMAGE_TAG': 'latest'}, 1),

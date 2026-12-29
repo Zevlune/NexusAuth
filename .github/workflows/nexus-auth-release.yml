@@ -33,6 +33,7 @@ jobs:
       - id: input
         env:
           TARGET: ${{ inputs.target }}
+          HOST_DOCKERFILE: ${{ vars.HOST_DOCKERFILE }}
           IMAGE_TAG: ${{ inputs.tag }}
         run: |
           if [[ "$GITHUB_REPOSITORY" != Zevlune/NexusAuth || "$GITHUB_REF" != refs/heads/main ]]; then
@@ -44,7 +45,15 @@ jobs:
             exit 1
           fi
           case "$TARGET" in
-            host) image=18790997531/nexusauth; dockerfile=src/NexusAuth.Host/Dockerfile ;;
+            host)
+              # 缺少变量时在启动整套 CI 前中止，仓库底稿不参与 Host 构建。
+              if [[ ! "$HOST_DOCKERFILE" =~ [^[:space:]] ]]; then
+                echo '::error::仓库变量 HOST_DOCKERFILE 未设置或内容为空，请在 Actions Variables 中填写完整的 Dockerfile。'
+                exit 1
+              fi
+              image=18790997531/nexusauth
+              dockerfile=""
+              ;;
             api) image=18790997531/nexusauth-workbench-api; dockerfile=admin/src/NexusAuth.Workbench.Api/Dockerfile ;;
             dashboard) image=18790997531/nexusauth-workbench-dashboard; dockerfile=admin/src/NexusAuth.Workbench.Dashboard/Dockerfile ;;
             *) echo '::error::Unknown image target.'; exit 1 ;;
@@ -81,6 +90,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Prepare Host Dockerfile
+        id: host_dockerfile
+        if: inputs.target == 'host'
+        # 用前置检查的摘要核对变量内容，避免发布未经检查的 Dockerfile。
+        env:
+          HOST_DOCKERFILE: ${{ vars.HOST_DOCKERFILE }}
+          EXPECTED_SHA256: ${{ needs.checks.outputs.host_dockerfile_sha256 }}
+        run: python3 .github/scripts/prepare-host-dockerfile.py
       - name: Generate Host runtime startup script
         if: inputs.target == 'host'
         shell: bash
@@ -147,7 +164,8 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          file: ${{ needs.validate.outputs.dockerfile }}
+          # 只有 API 和 Dashboard 使用仓库路径，Host 只使用本次生成的文件。
+          file: ${{ inputs.target != 'host' && needs.validate.outputs.dockerfile || steps.host_dockerfile.outputs.file }}
           platforms: linux/amd64
           load: true
           tags: nexusauth-release:scan
