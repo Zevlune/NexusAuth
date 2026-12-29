@@ -678,7 +678,7 @@ Dashboard 的 `npm run build` 先跑 `tsc -b` 再跑 Vite build，没有单独�
 
 ### 11.2 镜像与端口
 
-- Workbench API 镜像：`admin/src/NexusAuth.Workbench.Api/Dockerfile`，SDK 10 构建、`aspnet:10.0` 运行，监听 8080。
+- Workbench API 镜像：CI 使用[仓库变量 `WORKBENCH_API_DOCKERFILE`](container-release-verification.md#配置-dockerfile)，本地使用 [API Dockerfile](../admin/src/NexusAuth.Workbench.Api/Dockerfile)。SDK 10 构建、`aspnet:10.0` 运行，监听 8080。
 - Dashboard 镜像：`admin/src/NexusAuth.Workbench.Dashboard/Dockerfile`，Node 22 构建、Nginx 1.27 托管，监听 80。
 - 根 Compose 映射：`dashboard` → 宿主 `5560`；`db` → 宿主 `33210`；`sso` → 宿主 `5100`；`admin-api` 不映射宿主端口。
 

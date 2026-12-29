@@ -6,6 +6,24 @@
 
 工作流在 runner 本地构建并扫描目标镜像，导出 OCI 清单并按其摘要生成 GitHub 签名来源证明。工作流在本地验证该清单、复查用户输入的版本标签尚不存在后，仅使用该版本标签向 Docker Hub 直接推送一次；推送后仅以只读方式验证版本标签指向该摘要。当前流程不创建 candidate 标签；历史 candidate 标签不会自动清理，不能将其视为发布版本。Docker Hub 必须额外启用适用于版本标签的不可变标签策略并限制镜像推送权限，避免其他并发发布者在检查后覆盖标签。验证失败时停止部署并排查，不忽略错误。
 
+## 配置 Dockerfile
+
+三个手动发布入口按 `target` 选择 Dockerfile：
+
+| `target` | Dockerfile 来源 |
+| --- | --- |
+| `host` | 仓库变量 `HOST_DOCKERFILE` |
+| `api` | 仓库变量 `WORKBENCH_API_DOCKERFILE` |
+| `dashboard` | 仓库的 [Dashboard Dockerfile](../admin/src/NexusAuth.Workbench.Dashboard/Dockerfile) |
+
+两份 .NET 仓库文件 [Host Dockerfile](../src/NexusAuth.Host/Dockerfile) 和 [Workbench API Dockerfile](../admin/src/NexusAuth.Workbench.Api/Dockerfile) 只作为变量底稿和本地 Compose 的构建输入，CI 不会在变量缺失时回退使用。在仓库的 `Settings → Secrets and variables → Actions → Variables` 中配置 `HOST_DOCKERFILE` 和 `WORKBENCH_API_DOCKERFILE`，值为对应 Dockerfile 全文，保留换行，不要加外层引号、代码围栏或 Base64 编码。单个变量上限为 48 KB；变量仅限可信人员维护，内容中不要放密钥。
+
+- **失败与阻断**：变量未设置、为空或只有空白字符时，对应的 `host` 或 `api` 手动发布会在 `validate` 阶段提前停止。所有发布共用 PR CI 检查 Host 和 Workbench API 两个后端镜像，任一变量缺失都会阻止 Host、API 和 Dashboard 发布。
+- **摘要与构建约定**：每个 `FROM` 都必须固定 SHA-256 摘要。Workbench API 的 ASP.NET 运行镜像须保留精确补丁号，例如 `mcr.microsoft.com/dotnet/aspnet:10.0.16@sha256:...`。两个后端都使用非 root 用户。仅 Host 保留 `coverage` 构建参数、`/app/start.sh` 和 `/app/deploy.toml`；API 使用正常的 `dotnet` 入口。Host 和 API 发布任务会分别核对变量内容摘要与前置检查摘要，不一致时停止发布。
+- **恢复与重新运行**：变量丢失或摘要不一致时，用对应的 [Host 底稿](../src/NexusAuth.Host/Dockerfile) 或 [Workbench API 底稿](../admin/src/NexusAuth.Workbench.Api/Dockerfile) 全文恢复变量，保存后重新运行失败的工作流。更新变量后重新运行对应的发布工作流（包含 PR CI），再部署新镜像；现有容器不会自动更新。
+
+## 验证发布镜像
+
 部署时记录已审核工作流输出的镜像摘要，并在拉取前以该摘要验证来源。以下示例中的摘要和提交值必须替换为实际发布记录中的值。验证者需要能访问对应 GitHub 仓库的制品证明，以及 Docker Hub 镜像。
 
 ```sh

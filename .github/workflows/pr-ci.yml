@@ -4,6 +4,13 @@ on:
   pull_request:
   merge_group:
   workflow_call:
+    outputs:
+      host_dockerfile_sha256:
+        description: 本次 Host 构建验证使用的 Dockerfile 摘要
+        value: ${{ jobs.backend-images.outputs.host_dockerfile_sha256 }}
+      api_dockerfile_sha256:
+        description: 本次 Workbench API 构建验证使用的 Dockerfile 摘要
+        value: ${{ jobs.backend-images.outputs.api_dockerfile_sha256 }}
 
 permissions:
   contents: read
@@ -112,12 +119,26 @@ jobs:
 
   backend-images:
     name: Docker / backend runtime
+    outputs:
+      host_dockerfile_sha256: ${{ steps.host_dockerfile.outputs.sha256 }}
+      api_dockerfile_sha256: ${{ steps.api_dockerfile.outputs.sha256 }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Prepare Host Dockerfile
+        id: host_dockerfile
+        # 多行变量只通过环境传递，避免被 runner 的 shell 展开或执行。
+        env:
+          HOST_DOCKERFILE: ${{ vars.HOST_DOCKERFILE }}
+        run: python3 .github/scripts/prepare-backend-dockerfile.py host
+      - name: Prepare Workbench API Dockerfile
+        id: api_dockerfile
+        env:
+          WORKBENCH_API_DOCKERFILE: ${{ vars.WORKBENCH_API_DOCKERFILE }}
+        run: python3 .github/scripts/prepare-backend-dockerfile.py api
       - name: Generate Host runtime startup script
         shell: bash
         run: |
@@ -155,27 +176,41 @@ jobs:
           wait "$app_pid"
           EOF
           chmod 0555 start.sh
-      - name: Build pinned images and check the installed runtime
+      - name: Build and verify Host image
         shell: bash
+        env:
+          HOST_FILE: ${{ steps.host_dockerfile.outputs.file }}
         run: |
-          for file in src/NexusAuth.Host/Dockerfile admin/src/NexusAuth.Workbench.Api/Dockerfile; do
-            if [[ "$file" == "src/NexusAuth.Host/Dockerfile" ]]; then
-              # The coverage image is digest-pinned; validate installed .NET 10 runtimes.
-              docker build --build-arg coverage=false -f "$file" -t nexusauth:ci .
-              runtimes=$(docker run --rm --network none --entrypoint dotnet nexusauth:ci --list-runtimes)
-              grep -E '^Microsoft\.NETCore\.App 10\.' <<< "$runtimes"
-              grep -E '^Microsoft\.AspNetCore\.App 10\.' <<< "$runtimes"
-              continue
-            fi
-
-            # The API image uses an exact ASP.NET Core patch version and digest.
-            docker build -f "$file" -t nexusauth:ci .
-            expected=$(sed -n 's|^FROM mcr.microsoft.com/dotnet/aspnet:\([^@]*\)@sha256:.*|\1|p' "$file")
-            test -n "$expected"
-            runtimes=$(docker run --rm --network none --entrypoint dotnet nexusauth:ci --list-runtimes)
-            grep -F "Microsoft.NETCore.App $expected " <<< "$runtimes"
-            grep -F "Microsoft.AspNetCore.App $expected " <<< "$runtimes"
-          done
+          # 仅 Host 使用 coverage 基础镜像、启动脚本和 deploy.toml。
+          docker build --build-arg coverage=false -f "$HOST_FILE" -t nexusauth-host:ci .
+          docker run --rm --network none --entrypoint sh nexusauth-host:ci -ec '
+            test "$(id -u)" -ne 0
+            test -r /app/NexusAuth.Host.dll
+            test -x /app/start.sh
+            test -r /app/deploy.toml
+          '
+          runtimes=$(docker run --rm --network none --entrypoint dotnet nexusauth-host:ci --list-runtimes)
+          grep -E '^Microsoft\.NETCore\.App 10\.' <<< "$runtimes"
+          grep -E '^Microsoft\.AspNetCore\.App 10\.' <<< "$runtimes"
+      - name: Build and verify Workbench API image
+        shell: bash
+        env:
+          API_FILE: ${{ steps.api_dockerfile.outputs.file }}
+        run: |
+          # API 使用自己的 ASP.NET 镜像，核对实际安装的运行时与指定的补丁版本。
+          expected=$(sed -n 's|^FROM mcr.microsoft.com/dotnet/aspnet:\([^@]*\)@sha256:.*|\1|p' "$API_FILE")
+          [[ "$expected" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo '::error::WORKBENCH_API_DOCKERFILE 必须指定 ASP.NET 运行时的完整补丁版本和摘要。'
+            exit 1
+          }
+          docker build -f "$API_FILE" -t nexusauth-api:ci .
+          docker run --rm --network none --entrypoint sh nexusauth-api:ci -ec '
+            test "$(id -u)" -ne 0
+            test -r /app/NexusAuth.Workbench.Api.dll
+          '
+          runtimes=$(docker run --rm --network none --entrypoint dotnet nexusauth-api:ci --list-runtimes)
+          grep -F "Microsoft.NETCore.App $expected " <<< "$runtimes"
+          grep -F "Microsoft.AspNetCore.App $expected " <<< "$runtimes"
 
   dotnet-demo:
     name: .NET / demo/Demo.sln

@@ -33,6 +33,8 @@ jobs:
       - id: input
         env:
           TARGET: ${{ inputs.target }}
+          WORKBENCH_API_DOCKERFILE: ${{ vars.WORKBENCH_API_DOCKERFILE }}
+          HOST_DOCKERFILE: ${{ vars.HOST_DOCKERFILE }}
           IMAGE_TAG: ${{ inputs.tag }}
         run: |
           if [[ "$GITHUB_REPOSITORY" != Zevlune/NexusAuth || "$GITHUB_REF" != refs/heads/main ]]; then
@@ -43,9 +45,23 @@ jobs:
             echo '::error::Use a new version tag, for example 1.0.8 or 1.0.8-rc1.'
             exit 1
           fi
+          # 手动发布入口指定目标；后端缺少自己的变量时，在启动整套 CI 前停止。
+          require_dockerfile() {
+            if [[ ! "$2" =~ [^[:space:]] ]]; then
+              echo "::error::仓库变量 $1 未设置或内容为空，请在 Actions Variables 中填写完整的 Dockerfile。"
+              exit 1
+            fi
+          }
+          dockerfile=""
           case "$TARGET" in
-            host) image=18790997531/nexusauth; dockerfile=src/NexusAuth.Host/Dockerfile ;;
-            api) image=18790997531/nexusauth-workbench-api; dockerfile=admin/src/NexusAuth.Workbench.Api/Dockerfile ;;
+            host)
+              require_dockerfile HOST_DOCKERFILE "$HOST_DOCKERFILE"
+              image=18790997531/nexusauth
+              ;;
+            api)
+              require_dockerfile WORKBENCH_API_DOCKERFILE "$WORKBENCH_API_DOCKERFILE"
+              image=18790997531/nexusauth-workbench-api
+              ;;
             dashboard) image=18790997531/nexusauth-workbench-dashboard; dockerfile=admin/src/NexusAuth.Workbench.Dashboard/Dockerfile ;;
             *) echo '::error::Unknown image target.'; exit 1 ;;
           esac
@@ -81,6 +97,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Prepare backend Dockerfile
+        id: backend_dockerfile
+        if: inputs.target == 'host' || inputs.target == 'api'
+        # 用同一 target 选择变量及对应的 CI 摘要，缺少摘要也会失败。
+        env:
+          TARGET: ${{ inputs.target }}
+          HOST_DOCKERFILE: ${{ vars.HOST_DOCKERFILE }}
+          WORKBENCH_API_DOCKERFILE: ${{ vars.WORKBENCH_API_DOCKERFILE }}
+          EXPECTED_SHA256: ${{ needs.checks.outputs[format('{0}_dockerfile_sha256', inputs.target)] }}
+        run: python3 .github/scripts/prepare-backend-dockerfile.py "$TARGET"
       - name: Generate Host runtime startup script
         if: inputs.target == 'host'
         shell: bash
@@ -147,12 +173,12 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          file: ${{ needs.validate.outputs.dockerfile }}
+          # 只有 Dashboard 使用仓库文件，两个后端均使用对应变量生成的临时文件。
+          file: ${{ inputs.target == 'dashboard' && needs.validate.outputs.dockerfile || steps.backend_dockerfile.outputs.file }}
           platforms: linux/amd64
           load: true
           tags: nexusauth-release:scan
-          build-args: |
-            coverage=${{ inputs.coverage }}
+          build-args: ${{ inputs.target == 'host' && format('coverage={0}', inputs.coverage) || '' }}
       - name: Scan image
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:

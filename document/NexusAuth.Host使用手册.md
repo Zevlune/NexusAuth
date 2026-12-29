@@ -56,7 +56,7 @@ Host 可以在不启动 Workbench API、Dashboard 的情况下运行。Host 需�
 - 做邮箱验证码登录、邮箱绑定和找回密码时，需要可发信的 SMTP。
 - 做 Passkey 登录或注册时，浏览器访问的域名、Origin 必须与 WebAuthn 配置一致。
 
-Host 镜像构建见 [`src/NexusAuth.Host/Dockerfile`](../src/NexusAuth.Host/Dockerfile)，运行端口为容器内的 `8080`。镜像以 UID/GID `1654` 的非 root `app` 用户运行，数据目录和日志目录归该用户所有。
+Host 镜像在 CI 中使用[仓库变量 `HOST_DOCKERFILE`](container-release-verification.md#配置-dockerfile)，本地构建见 [`src/NexusAuth.Host/Dockerfile`](../src/NexusAuth.Host/Dockerfile)，运行端口为容器内的 `8080`。镜像以 UID/GID `1654` 的非 root `app` 用户运行，数据目录和日志目录归该用户所有。
 
 ### 2.2 只启动 db 和 sso 的 Compose 流程
 
