@@ -41,8 +41,11 @@ jobs:
             echo '::error::Only main of Zevlune/NexusAuth can publish an image.'
             exit 1
           fi
-          if [[ ${#IMAGE_TAG} -gt 128 || ! "$IMAGE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9]+)*$ ]]; then
-            echo '::error::Use a new version tag, for example 1.0.8 or 1.0.8-rc1.'
+          # 三个镜像只接受三段数字和可选的小写 -rc；单独的 0 合法，其他数字不能有前导零。
+          number='(0|[1-9][0-9]*)'
+          version_pattern="^${number}[.]${number}[.]${number}(-rc)?$"
+          if [[ ${#IMAGE_TAG} -gt 128 || ! "$IMAGE_TAG" =~ $version_pattern ]]; then
+            echo '::error::镜像版本仅支持 X.Y.Z 或 X.Y.Z-rc（如 1.0.0、1.0.0-rc），每段数字不能有前导零，最长 128 个字符。'
             exit 1
           fi
           # 手动发布入口指定目标；后端缺少自己的变量时，在启动整套 CI 前停止。

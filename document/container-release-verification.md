@@ -1,10 +1,67 @@
 # 容器镜像发布与验证
 
-三个手动发布工作流只接受 `Zevlune/NexusAuth` 的 `main`，并要求输入尚不存在的版本标签，例如 `1.2.3` 或 `1.2.3-rc1`。`latest` 和其他可变标签不允许用于这些工作流。发布前会运行完整 PR CI，包括分别构建 Host 和 Workbench API 测试镜像，核对其中的 .NET 和 ASP.NET Core 运行时版本。检查通过后，发布工作流单独构建一次目标候选镜像，并扫描其高危和严重漏洞。任何检查失败都会终止后续发布。
+三个手动发布工作流只接受 `Zevlune/NexusAuth` 的 `main`，版本标签仅接受尚未使用的 `X.Y.Z` 或 `X.Y.Z-rc`（例 `1.0.0`、`1.0.0-rc`），最长 128 字符；各段为 0 或无前导零的非负整数，后缀仅限小写 `-rc`，不能带序号。`latest` 和其他可变标签不允许用于这些工作流。发布前会运行完整 PR CI，包括分别构建 Host 和 Workbench API 测试镜像，核对其中的 .NET 和 ASP.NET Core 运行时版本。检查通过后，发布工作流单独构建一次目标候选镜像，并扫描其高危和严重漏洞。任何检查失败都会终止后续发布。
 
 仓库管理员须先配置 GitHub 环境 `image-release`，将部署分支限制为 `main`，并仅在该环境中配置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。删除同名仓库级和组织级发布密钥，防止其他分支绕过环境限制。环境未配置前不得启用发布；仓库保护规则还应限制谁能修改 `main` 和发布工作流。
 
 工作流在 runner 本地构建并扫描目标镜像，导出 OCI 清单并按其摘要生成 GitHub 签名来源证明。工作流在本地验证该清单、复查用户输入的版本标签尚不存在后，仅使用该版本标签向 Docker Hub 直接推送一次；推送后仅以只读方式验证版本标签指向该摘要。当前流程不创建 candidate 标签；历史 candidate 标签不会自动清理，不能将其视为发布版本。Docker Hub 必须额外启用适用于版本标签的不可变标签策略并限制镜像推送权限，避免其他并发发布者在检查后覆盖标签。验证失败时停止部署并排查，不忽略错误。
+
+## 镜像构建与覆盖率采集
+
+在 **Actions** 选择项目对应的工作流。入口会自动传入 `target`，你只需填写版本号；只有 Host 提供 `coverage` 开关，默认关闭。
+
+```mermaid
+flowchart TD
+    A["GitHub Actions · Run workflow"] --> H["Host"]
+    A --> W["Workbench API"]
+    A --> D["Dashboard"]
+    H -->|target: host| R["nexus-auth-release.yml"]
+    W -->|target: api| R
+    D -->|target: dashboard| R
+    R --> V{"main、版本号和目标配置有效？"}
+    V -->|否| Stop["停止发布"]
+    V -->|是| CI["共享 PR CI · 验证两个后端及其他检查"]
+    CI -->|失败| Stop
+    CI -->|通过| T{"按 target 选择发布文件"}
+    T -->|host| HF["HOST_DOCKERFILE"]
+    T -->|api| WF["WORKBENCH_API_DOCKERFILE"]
+    T -->|dashboard| DF["仓库中的 Dashboard Dockerfile"]
+    HF --> HS["核对摘要，生成 start.sh<br/>传入 coverage 构建参数"]
+    WF --> WS["核对 API Dockerfile 摘要"]
+    HS --> B["只构建本次选中的发布镜像"]
+    WS --> B
+    DF --> B
+    B --> S["漏洞扫描、签名与验证"]
+    S -->|通过| P["向 Docker Hub 推送一次版本标签"]
+    S -->|失败| Stop
+```
+
+[共享发布工作流](../.github/workflows/nexus-auth-release.yml)负责构建和推送。下面的采集流程从**部署并启动 Host 容器后**开始。[PR CI](../.github/workflows/pr-ci.yml) 构建 Host 测试镜像时固定使用 `coverage=false`，不会采集部署环境的业务覆盖率。
+
+### Host 运行时覆盖率
+
+```mermaid
+flowchart TD
+    Boot["Host 容器执行 /app/start.sh"] --> Flag{"COVERAGE 为 true？"}
+    Flag -->|否| App["默认仅启动 NexusAuth.Host.dll · 8080"]
+    Flag -->|是| Check{"Sidecar DLL 存在？"}
+    Check -->|否| Fail["启动失败，查看容器日志"]
+    Check -->|是| Both["启动 Coverage.Sidecar.dll · 6200<br/>启动 NexusAuth.Host.dll · 8080"]
+    Both --> Ready{"Host 已加入采集会话<br/>且快照目录可写？"}
+    Ready -->|否| Fix["补齐会话和目录权限后再采集"]
+    Ready -->|是| Test["向 Host 发送业务测试请求"]
+    Test --> Trigger["采集客户端向 Sidecar 发送 POST /coverage"]
+    Trigger --> Snap["dotnet-coverage snapshot<br/>生成 Cobertura XML"]
+    Snap --> Upload["Sidecar 将快照上传到请求指定的 uploadUrl"]
+    Upload -->|成功| Done["返回结果，清理已上传的快照"]
+    Upload -->|失败| Log["检查 Sidecar 日志及保留的快照"]
+```
+
+**启动 Sidecar 不等于已开始采集。** [Host Dockerfile](../src/NexusAuth.Host/Dockerfile) 将构建参数 `coverage` 写入环境变量 `COVERAGE`。当前启动脚本直接运行 Host，没有创建 `dotnet-coverage` 会话。部署环境需要另行为 Host 建立与 Sidecar 匹配的采集会话，使用 Cobertura 格式，并让容器用户能写入 `/coverage/snapshots`。
+
+- **检查进程**：Sidecar 默认路径为 `/opt/coverage-sidecar/Coverage.Sidecar.dll`，可用 `SIDECAR_DLL` 覆盖。容器内 `GET http://127.0.0.1:6200/health` 返回 `200` 只说明 Sidecar 可访问。
+- **触发快照**：业务测试完成后，从能访问 Sidecar 的采集客户端向 `6200` 端口的 `POST /coverage` 发送 JSON，提供 `uploadUrl`、`serviceUk` 和 `env`。上传由 Sidecar 执行，GitHub Actions 不会自动发起该请求。
+- **排查失败**：若收到 `502`，先看容器日志。出现 `Permission denied` 时，检查挂载目录是否允许应用用户（默认 UID/GID `1654:1654`）写入。容器内可用 `find /coverage/snapshots -type f -name 'coverage-*.xml'` 查找残留快照。上传成功后文件可能已被清理。
 
 ## 配置 Dockerfile
 

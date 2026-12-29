@@ -25,6 +25,7 @@ Host 的启动流程不要求启动 Workbench 或 Dashboard。Workbench 手册�
 | [共享验证码、管理审计与历史数据升级](2026-12-26-升级清单.md) | 升级顺序、历史邮箱盘点与重新验证、同名资源授权核查、发送与失败预算 |
 | [UTC 时间戳发布检查](utc-timestamp-release-check.md) | 持久化与 API 时间格式的发布检查 |
 | [2026-10-23 未关闭 Issue 排期](open-issue-triage-2026-10-23.md) | 29 个开放 Issue 的优先级、本轮修复与后续范围 |
+| [镜像构建与覆盖率采集](container-release-verification.md#镜像构建与覆盖率采集) | GitHub Actions 构建与 Host 覆盖率采集流程 |
 
 [快速启动旧入口](01-快速启动.md) 已改为两套手册的导航。专题文档用于补充主手册；部署时先按所属应用的主手册完成配置。
 

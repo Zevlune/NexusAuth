@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'New immutable version tag (for example, 1.0.8)'
+        description: '新版本号：仅限 X.Y.Z 或 X.Y.Z-rc（如 1.0.0、1.0.0-rc），数字无前导零，最长 128 字符'
         required: true
         type: string
 
