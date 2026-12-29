@@ -12,17 +12,19 @@
 
 ```mermaid
 flowchart TD
-    A["GitHub Actions · Run workflow"] --> H["Host"]
-    A --> W["Workbench API"]
-    A --> D["Dashboard"]
+    A["打开 GitHub Actions"] --> Project{"要构建哪个项目？"}
+    Project --> H["Host"]
+    Project --> W["Workbench API"]
+    Project --> D["Dashboard"]
     H -->|target: host| R["nexus-auth-release.yml"]
     W -->|target: api| R
     D -->|target: dashboard| R
     R --> V{"main、版本号和目标配置有效？"}
-    V -->|否| Stop["停止发布"]
-    V -->|是| CI["共享 PR CI · 验证两个后端及其他检查"]
-    CI -->|失败| Stop
-    CI -->|通过| T{"按 target 选择发布文件"}
+    V -->|否| Stop(["停止发布"])
+    V -->|是| RunCI["执行共享 PR CI<br/>验证两个后端及其他检查"]
+    RunCI --> CiCheck{"CI 检查是否通过？"}
+    CiCheck -->|否| Stop
+    CiCheck -->|是| T{"target 的值是什么？"}
     T -->|host| HF["HOST_DOCKERFILE"]
     T -->|api| WF["WORKBENCH_API_DOCKERFILE"]
     T -->|dashboard| DF["仓库中的 Dashboard Dockerfile"]
@@ -31,9 +33,10 @@ flowchart TD
     HS --> B["只构建本次选中的发布镜像"]
     WS --> B
     DF --> B
-    B --> S["漏洞扫描、签名与验证"]
-    S -->|通过| P["向 Docker Hub 推送一次版本标签"]
-    S -->|失败| Stop
+    B --> Scan["执行漏洞扫描、签名与验证"]
+    Scan --> ScanCheck{"扫描与签名验证是否通过？"}
+    ScanCheck -->|否| Stop
+    ScanCheck -->|是| P["向 Docker Hub 推送一次版本标签"]
 ```
 
 [共享发布工作流](../.github/workflows/nexus-auth-release.yml)负责构建和推送。下面的采集流程从**部署并启动 Host 容器后**开始。[PR CI](../.github/workflows/pr-ci.yml) 构建 Host 测试镜像时固定使用 `coverage=false`，不会采集部署环境的业务覆盖率。
@@ -45,7 +48,7 @@ flowchart TD
     Boot["Host 容器执行 /app/start.sh"] --> Flag{"COVERAGE 为 true？"}
     Flag -->|否| App["默认仅启动 NexusAuth.Host.dll · 8080"]
     Flag -->|是| Check{"Sidecar DLL 存在？"}
-    Check -->|否| Fail["启动失败，查看容器日志"]
+    Check -->|否| Fail(["启动失败，查看容器日志"])
     Check -->|是| Both["启动 Coverage.Sidecar.dll · 6200<br/>启动 NexusAuth.Host.dll · 8080"]
     Both --> Ready{"Host 已加入采集会话<br/>且快照目录可写？"}
     Ready -->|否| Fix["补齐会话和目录权限后再采集"]
@@ -53,8 +56,9 @@ flowchart TD
     Test --> Trigger["采集客户端向 Sidecar 发送 POST /coverage"]
     Trigger --> Snap["dotnet-coverage snapshot<br/>生成 Cobertura XML"]
     Snap --> Upload["Sidecar 将快照上传到请求指定的 uploadUrl"]
-    Upload -->|成功| Done["返回结果，清理已上传的快照"]
-    Upload -->|失败| Log["检查 Sidecar 日志及保留的快照"]
+    Upload --> UploadCheck{"上传是否成功？"}
+    UploadCheck -->|是| Done["返回结果，清理已上传的快照"]
+    UploadCheck -->|否| Log["检查 Sidecar 日志及保留的快照"]
 ```
 
 **启动 Sidecar 不等于已开始采集。** [Host Dockerfile](../src/NexusAuth.Host/Dockerfile) 将构建参数 `coverage` 写入环境变量 `COVERAGE`。当前启动脚本直接运行 Host，没有创建 `dotnet-coverage` 会话。部署环境需要另行为 Host 建立与 Sidecar 匹配的采集会话，使用 Cobertura 格式，并让容器用户能写入 `/coverage/snapshots`。
