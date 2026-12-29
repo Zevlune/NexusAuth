@@ -28,55 +28,69 @@ def step_script(start: str, end: str | None = None) -> str:
 
 
 class ReleaseHardeningTests(unittest.TestCase):
-    def test_host_dockerfile_requires_variable_and_matching_release_digest(self) -> None:
-        template = (ROOT / 'src/NexusAuth.Host/Dockerfile').read_text(encoding='utf-8')
-        prepare = ROOT / '.github/scripts/prepare-host-dockerfile.py'
+    def test_backend_dockerfiles_require_their_own_variable_and_release_digest(self) -> None:
+        templates = {
+            'HOST_DOCKERFILE': (ROOT / 'src/NexusAuth.Host/Dockerfile').read_text(encoding='utf-8'),
+            'WORKBENCH_API_DOCKERFILE': (ROOT / 'admin/src/NexusAuth.Workbench.Api/Dockerfile').read_text(encoding='utf-8'),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            files = []
+            for target, variable in [('host', 'HOST_DOCKERFILE'), ('api', 'WORKBENCH_API_DOCKERFILE')]:
+                with self.subTest(target=target):
+                    files.append(self.check_backend_dockerfile(target, variable, templates, Path(temp)))
+            self.assertEqual(len(set(files)), 2, 'Host and API must not overwrite each other')
+
+    def check_backend_dockerfile(self, target, variable, templates, temp):
+        prepare = ROOT / '.github/scripts/prepare-backend-dockerfile.py'
+        template = templates[variable]
         # The runner must treat shell substitutions and Docker variables as literal text.
         custom = template + 'LABEL note="$(echo sentinel) $APP_UID ${coverage}"\n'
-        with tempfile.TemporaryDirectory() as temp:
-            output = Path(temp) / 'outputs'
-            env = dict(os.environ, RUNNER_TEMP=temp, GITHUB_OUTPUT=str(output))
-            env.pop('HOST_DOCKERFILE', None)
-            env.pop('EXPECTED_SHA256', None)
+        output = temp / 'outputs'
+        env = dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output))
+        env.update(templates)
+        env.pop(variable)
+        env.pop('EXPECTED_SHA256', None)
+        existing = set(temp.iterdir()) | {output}
 
-            def render(**settings):
-                output.write_text('', encoding='utf-8')
-                return subprocess.run(
-                    [sys.executable, str(prepare)], cwd=ROOT, env=env | settings,
-                    capture_output=True, text=True, timeout=10,
-                )
+        def render(**settings):
+            output.write_text('', encoding='utf-8')
+            return subprocess.run(
+                [sys.executable, str(prepare), target], cwd=ROOT, env=env | settings,
+                capture_output=True, text=True, timeout=10,
+            )
 
-            # Even a matching release digest must not allow fallback to the tracked file.
-            for settings in (
-                {},
-                {'HOST_DOCKERFILE': ''},
-                {'HOST_DOCKERFILE': ' \t\r\n '},
-                {'EXPECTED_SHA256': hashlib.sha256(template.encode()).hexdigest()},
-            ):
-                with self.subTest(settings=settings):
-                    result = render(**settings)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn('HOST_DOCKERFILE', result.stderr)
-                    self.assertEqual(output.read_text(), '')
-                    self.assertEqual(list(Path(temp).iterdir()), [output])
-
-            result = render(HOST_DOCKERFILE=custom.replace('\n', '\r\n'))
-            self.assertEqual(result.returncode, 0, result.stderr)
-            values = dict(line.split('=', 1) for line in output.read_text().splitlines())
-            self.assertEqual(Path(values['file']).read_bytes(), custom.encode())
-            self.assertEqual(values['sha256'], hashlib.sha256(custom.encode()).hexdigest())
-            self.assertNotIn('sentinel', result.stdout + result.stderr)
-
-            digest = values['sha256']
-            self.assertEqual(render(HOST_DOCKERFILE=custom, EXPECTED_SHA256=digest).returncode, 0)
-            for settings in (
-                {'HOST_DOCKERFILE': 'not a Dockerfile'},
-                {'HOST_DOCKERFILE': 'FROM unpinned:latest\n' + template},
-                {'HOST_DOCKERFILE': template, 'EXPECTED_SHA256': digest},
-                {'HOST_DOCKERFILE': custom, 'EXPECTED_SHA256': ''},
-            ):
-                self.assertNotEqual(render(**settings).returncode, 0)
+        # Even a matching release digest must not allow fallback to the tracked file.
+        for settings in (
+            {},
+            {variable: ''},
+            {variable: ' \t\r\n '},
+            {'EXPECTED_SHA256': hashlib.sha256(template.encode()).hexdigest()},
+        ):
+            with self.subTest(settings=settings):
+                result = render(**settings)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(variable, result.stderr)
                 self.assertEqual(output.read_text(), '')
+                self.assertEqual(set(temp.iterdir()), existing)
+
+        result = render(**{variable: custom.replace('\n', '\r\n')})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        self.assertEqual(Path(values['file']).read_bytes(), custom.encode())
+        self.assertEqual(values['sha256'], hashlib.sha256(custom.encode()).hexdigest())
+        self.assertNotIn('sentinel', result.stdout + result.stderr)
+
+        digest = values['sha256']
+        self.assertEqual(render(**{variable: custom}, EXPECTED_SHA256=digest).returncode, 0)
+        for settings in (
+            {variable: 'not a Dockerfile'},
+            {variable: 'FROM unpinned:latest\n' + template},
+            {variable: template, 'EXPECTED_SHA256': digest},
+            {variable: custom, 'EXPECTED_SHA256': ''},
+        ):
+            self.assertNotEqual(render(**settings).returncode, 0)
+            self.assertEqual(output.read_text(), '')
+        return values['file']
 
     def test_actions_are_pinned_and_checks_precede_publish(self) -> None:
         workflows = list((ROOT / '.github/workflows').glob('*.yml'))
@@ -212,6 +226,7 @@ fi
                 'GITHUB_OUTPUT': (Path(temp) / 'outputs').as_posix(),
                 'TARGET': 'host',
                 'HOST_DOCKERFILE': (ROOT / 'src/NexusAuth.Host/Dockerfile').read_text(encoding='utf-8'),
+                'WORKBENCH_API_DOCKERFILE': (ROOT / 'admin/src/NexusAuth.Workbench.Api/Dockerfile').read_text(encoding='utf-8'),
                 'IMAGE_TAG': '1.2.3',
                 'MOCK_STATUS': '404',
             }
@@ -220,7 +235,9 @@ fi
                 ({'HOST_DOCKERFILE': ''}, 1),
                 ({'HOST_DOCKERFILE': ' \t\r\n'}, 1),
                 ({'TARGET': 'api', 'HOST_DOCKERFILE': ''}, 0),
-                ({'TARGET': 'dashboard', 'HOST_DOCKERFILE': ''}, 0),
+                ({'TARGET': 'api', 'WORKBENCH_API_DOCKERFILE': ''}, 1),
+                ({'TARGET': 'api', 'WORKBENCH_API_DOCKERFILE': ' \t\n'}, 1),
+                ({'TARGET': 'dashboard', 'HOST_DOCKERFILE': '', 'WORKBENCH_API_DOCKERFILE': ''}, 0),
                 ({'GITHUB_REF': 'refs/heads/feature'}, 1),
                 ({'GITHUB_REPOSITORY': 'other/repository'}, 1),
                 ({'IMAGE_TAG': 'latest'}, 1),
@@ -230,11 +247,23 @@ fi
                 ({'MOCK_STATUS': '503'}, 1),
             ):
                 with self.subTest(changes=changes):
+                    output = Path(env['GITHUB_OUTPUT'])
+                    output.write_text('', encoding='utf-8')
                     result = subprocess.run(
                         [BASH, '-eo', 'pipefail', '-c', 'curl() { printf "%s" "$MOCK_STATUS"; }\n' + script],
                         env=env | changes, capture_output=True, text=True, check=False,
                     )
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    if expected == 0:
+                        outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+                        target = changes.get('TARGET', 'host')
+                        image, path = {
+                            'host': ('nexusauth', ''),
+                            'api': ('nexusauth-workbench-api', ''),
+                            'dashboard': ('nexusauth-workbench-dashboard', 'admin/src/NexusAuth.Workbench.Dashboard/Dockerfile'),
+                        }[target]
+                        self.assertEqual(outputs['image'], '18790997531/' + image)
+                        self.assertEqual(outputs['dockerfile'], path)
 
     @unittest.skipUnless(BASH, 'Bash is required to execute the release scripts')
     def test_only_verified_version_is_pushed_once(self) -> None:
