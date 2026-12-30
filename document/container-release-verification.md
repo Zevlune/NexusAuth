@@ -29,10 +29,10 @@ flowchart TD
     RunCI --> CiCheck{"CI 检查是否通过？"}
     CiCheck -->|否| Stop
     CiCheck -->|是| T{"target 的值是什么？"}
-    T -->|host| HF["HOST_DOCKERFILE"]
-    T -->|api| WF["WORKBENCH_API_DOCKERFILE"]
+    T -->|host| HF["GitHub Actions variable<br/>HOST_DOCKERFILE"]
+    T -->|api| WF["GitHub Actions variable<br/>WORKBENCH_API_DOCKERFILE"]
     T -->|dashboard| DF["仓库中的 Dashboard Dockerfile"]
-    HF --> HS["核对摘要，生成 start.sh<br/>传入 coverage 构建参数"]
+    HF --> HS["核对摘要；run 步骤直接内联创建 start.sh<br/>传入 coverage 构建参数"]
     WF --> WS["核对 API Dockerfile 摘要"]
     HS --> B["只构建本次选中的发布镜像"]
     WS --> B
@@ -50,26 +50,36 @@ flowchart TD
 ```mermaid
 flowchart TD
     Boot["Host 容器执行 /app/start.sh"] --> Flag{"COVERAGE 为 true？"}
-    Flag -->|否| App["默认仅启动 NexusAuth.Host.dll · 8080"]
+    Flag -->|否| App["直接启动 NexusAuth.Host.dll · 8080<br/>不启动 Sidecar 或 dotnet-coverage"]
     Flag -->|是| Check{"Sidecar DLL 存在？"}
     Check -->|否| Fail(["启动失败，查看容器日志"])
-    Check -->|是| Both["启动 Coverage.Sidecar.dll · 6200<br/>启动 NexusAuth.Host.dll · 8080"]
-    Both --> Ready{"Host 已加入采集会话<br/>且快照目录可写？"}
-    Ready -->|否| Fix["补齐会话和目录权限后再采集"]
+    Check -->|是| Both["启动 Coverage.Sidecar.dll · 6200<br/>dotnet-coverage collect --session-id $SERVICEUK<br/>启动 NexusAuth.Host.dll · 8080"]
+    Both --> Ready{"SERVICEUK 已设置、Host 已加入会话<br/>且 /coverage 可写？"}
+    Ready -->|否| Fix["设置 SERVICEUK、补齐会话或目录权限后再采集"]
     Ready -->|是| Test["向 Host 发送业务测试请求"]
-    Test --> Trigger["采集客户端向 Sidecar 发送 POST /coverage"]
-    Trigger --> Snap["dotnet-coverage snapshot<br/>生成 Cobertura XML"]
+    Test --> Trigger["采集客户端向 Sidecar 发送 POST /coverage<br/>JSON serviceUk 与 SERVICEUK 一致"]
+    Trigger --> Snap["dotnet-coverage snapshot<br/>写入 /coverage/snapshots/coverage-*.xml"]
     Snap --> Upload["Sidecar 将快照上传到请求指定的 uploadUrl"]
     Upload --> UploadCheck{"上传是否成功？"}
     UploadCheck -->|是| Done["返回结果，清理已上传的快照"]
-    UploadCheck -->|否| Log["检查 Sidecar 日志及保留的快照"]
+    UploadCheck -->|否| Log["检查容器 stdout 日志及保留的失败快照"]
 ```
 
-**启动 Sidecar 不等于已开始采集。** [Host Dockerfile](../src/NexusAuth.Host/Dockerfile) 将构建参数 `coverage` 写入环境变量 `COVERAGE`。当前启动脚本直接运行 Host，没有创建 `dotnet-coverage` 会话。部署环境需要另行为 Host 建立与 Sidecar 匹配的采集会话，使用 Cobertura 格式，并让容器用户能写入 `/coverage/snapshots`。
+Host 的实际 Dockerfile 从 GitHub Actions variable `HOST_DOCKERFILE` 获取，仓库中的 [Host Dockerfile](../src/NexusAuth.Host/Dockerfile) 只作底稿。Host 镜像中的 `COVERAGE` 来自构建参数 `coverage`，默认值为 `false`。CI 在构建 Host 镜像前通过 `run` 步骤直接内联创建 `start.sh`，不使用仓库脚本模板；实际 Dockerfile 将该构建上下文文件复制到镜像的 `/app/start.sh` 并作为入口。`COVERAGE=false` 或未设置时，启动脚本直接运行 `NexusAuth.Host.dll`，不启动 Sidecar，也不启动 `dotnet-coverage collect`。`COVERAGE=true` 时，Sidecar 与 Host 必须在同一容器内，启动脚本执行 `dotnet-coverage collect` 启动 Host，`SERVICEUK` 由容器运行时环境传入并作为非空的 `--session-id`，采集使用 Cobertura 格式：
 
-- **检查进程**：Sidecar 默认路径为 `/opt/coverage-sidecar/Coverage.Sidecar.dll`，可用 `SIDECAR_DLL` 覆盖。容器内 `GET http://127.0.0.1:6200/health` 返回 `200` 只说明 Sidecar 可访问。
-- **触发快照**：业务测试完成后，从能访问 Sidecar 的采集客户端向 `6200` 端口的 `POST /coverage` 发送 JSON，提供 `uploadUrl`、`serviceUk` 和 `env`。上传由 Sidecar 执行，GitHub Actions 不会自动发起该请求。
-- **排查失败**：若收到 `502`，先看容器日志。出现 `Permission denied` 时，检查挂载目录是否允许应用用户（默认 UID/GID `1654:1654`）写入。容器内可用 `find /coverage/snapshots -type f -name 'coverage-*.xml'` 查找残留快照。上传成功后文件可能已被清理。
+```sh
+dotnet-coverage collect \
+  --session-id "$SERVICEUK" \
+  --output /coverage/coverage.cobertura.xml \
+  --output-format cobertura \
+  -- dotnet NexusAuth.Host.dll --urls "http://+:8080"
+```
+
+- **会话与路径**：`collect --session-id` 和 Sidecar `POST /coverage` 请求 JSON 中的 `serviceUk` 必须与运行时传入的 `SERVICEUK` 一致。`collect` 的最终 Cobertura 默认写入 `/coverage/coverage.cobertura.xml`，会话结束时落盘；内联脚本可通过 `DOTNET_COVERAGE_DIR`、`DOTNET_COVERAGE_OUTPUT` 调整目录和文件名。Sidecar 快照固定写入 `/coverage/snapshots/coverage-<timestamp>-<guid>.xml`，上传成功后删除，失败时保留。
+- **Sidecar 请求模型**：当前镜像中的 Sidecar 只消费 `uploadUrl`、`serviceUk`、`env`、`reportType` 和 `timeoutSeconds`。`uploadUrl` 必须是 HTTP 或 HTTPS 绝对地址，`uploadUrl`、`serviceUk`、`env` 必填；`reportType` 可选，支持 `Full`、`Incremental`、`Auto`，默认 `Full`；`timeoutSeconds` 可选，默认 `120`，必须大于 `0`。`issueKey`、`buildSha` 不在请求模型中，JSON 中即使传入也会被忽略，不会加入 multipart 上传。Sidecar 实际上传 `file`、`serviceUk`、`reportType`、`env` 和 `fileName`。
+- **持久化与日志**：容器重建后仍需保留最终 Cobertura 和失败快照时，将可写持久卷挂载到 `/coverage`，并允许容器应用用户（默认 UID/GID `1654:1654`）写入。Sidecar 日志只输出到容器 stdout（例如用 `docker logs` 查看），不会写入 `/coverage/logs` 或生成日志文件。
+- **检查进程**：Sidecar 默认路径为 `/opt/coverage-sidecar/Coverage.Sidecar.dll`，可用 `SIDECAR_DLL` 覆盖。容器内 `GET http://127.0.0.1:6200/health` 返回 `200` 只说明 Sidecar 可访问，不校验采集会话或上传目标。
+- **触发与排查**：业务测试完成后，从能访问 Sidecar 的采集客户端向 `6200` 端口的 `POST /coverage` 发送 JSON；上传由 Sidecar 执行，GitHub Actions 不会自动发起该请求。收到 `400` 时检查必填字段、`timeoutSeconds` 和 `uploadUrl`，`409` 表示已有快照正在执行；收到 `502` 时查看容器 stdout 日志，并核对 `COVERAGE=true`、`SERVICEUK` 与请求的 `serviceUk`。出现 `Permission denied` 时，检查 `/coverage` 挂载目录是否允许应用用户写入。失败快照保留在 `/coverage/snapshots`，容器内可用 `find /coverage/snapshots -type f -name 'coverage-*.xml'` 查找；上传成功后文件会被清理。
 
 ## 配置 Dockerfile
 
@@ -77,15 +87,15 @@ flowchart TD
 
 | `target` | Dockerfile 来源 |
 | --- | --- |
-| `host` | 仓库变量 `HOST_DOCKERFILE` |
-| `api` | 仓库变量 `WORKBENCH_API_DOCKERFILE` |
+| `host` | GitHub Actions variable `HOST_DOCKERFILE` |
+| `api` | GitHub Actions variable `WORKBENCH_API_DOCKERFILE` |
 | `dashboard` | 仓库的 [Dashboard Dockerfile](../admin/src/NexusAuth.Workbench.Dashboard/Dockerfile) |
 
-两份 .NET 仓库文件 [Host Dockerfile](../src/NexusAuth.Host/Dockerfile) 和 [Workbench API Dockerfile](../admin/src/NexusAuth.Workbench.Api/Dockerfile) 只作为变量底稿和本地 Compose 的构建输入，CI 不会在变量缺失时回退使用。在仓库的 `Settings → Secrets and variables → Actions → Variables` 中配置 `HOST_DOCKERFILE` 和 `WORKBENCH_API_DOCKERFILE`，值为对应 Dockerfile 全文，保留换行，不要加外层引号、代码围栏或 Base64 编码。单个变量上限为 48 KB；变量仅限可信人员维护，内容中不要放密钥。
+仓库中的 [Host Dockerfile](../src/NexusAuth.Host/Dockerfile) 和 [Workbench API Dockerfile](../admin/src/NexusAuth.Workbench.Api/Dockerfile) 只作底稿。Host 和 API 的实际 Dockerfile 分别从 GitHub Actions variable `HOST_DOCKERFILE` 和 `WORKBENCH_API_DOCKERFILE` 获取，CI 不会在变量缺失时回退使用仓库文件。在仓库的 `Settings → Secrets and variables → Actions → Variables` 中配置 `HOST_DOCKERFILE` 和 `WORKBENCH_API_DOCKERFILE`，值为对应 Dockerfile 全文，保留换行，不要加外层引号、代码围栏或 Base64 编码。单个变量上限为 48 KB；变量仅限可信人员维护，内容中不要放密钥。
 
 - **失败与阻断**：变量未设置、为空或只有空白字符时，对应的 `host` 或 `api` 手动发布会在 `validate` 阶段提前停止。所有发布共用 PR CI 检查 Host 和 Workbench API 两个后端镜像，任一变量缺失都会阻止 Host、API 和 Dashboard 发布。
 - **基础镜像版本**：在两个后端的 Actions 变量里，`FROM` 可以只写版本标签，无需手填 `@sha256:…`。例如 SDK 用 `mcr.microsoft.com/dotnet/sdk:10.0.405`，Host 运行镜像用 `18790997531/dotnet-runtime-coverage:10.0-rc1`。Workbench API 的 ASP.NET 运行镜像须指定完整补丁版本，如 `mcr.microsoft.com/dotnet/aspnet:10.0.16`，CI 会核对容器实际安装的版本。
-- **构建约定**：两个后端都使用非 root 用户。仅 Host 保留 `coverage` 构建参数、`/app/start.sh` 和 `/app/deploy.toml`；API 使用正常的 `dotnet` 入口。CI 自动计算 Dockerfile 全文的摘要，发布时若变量内容发生变化则停止。这个校验只检查文件内容，不能防止同一标签被上游改指另一份镜像。
+- **构建约定**：两个后端都使用非 root 用户。仅 Host 保留 `coverage` 构建参数、`/app/start.sh` 和 `/app/deploy.toml`；API 使用正常的 `dotnet` 入口。CI 自动计算变量中 Dockerfile 全文的摘要，发布时若变量内容发生变化则停止。这个校验只检查文件内容，不能防止同一标签被上游改指另一份镜像。
 - **恢复与重新运行**：变量丢失或摘要不一致时，用对应的 [Host 底稿](../src/NexusAuth.Host/Dockerfile) 或 [Workbench API 底稿](../admin/src/NexusAuth.Workbench.Api/Dockerfile) 全文恢复变量，保存后重新运行失败的工作流。更新变量后重新运行对应的发布工作流（包含 PR CI），再部署新镜像；现有容器不会自动更新。
 
 ## 验证发布镜像

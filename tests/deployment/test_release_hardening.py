@@ -1,6 +1,9 @@
 import hashlib
+import json
 import os
+import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -12,6 +15,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/nexus-auth-release.yml'
+WORKFLOWS = (
+    ROOT / '.github/workflows/pr-ci.yml',
+    WORKFLOW,
+)
 BASH = (
     'C:/Program Files/Git/bin/bash.exe'
     if Path('C:/Program Files/Git/bin/bash.exe').exists()
@@ -19,12 +26,365 @@ BASH = (
 )
 
 
-def step_script(start: str, end: str | None = None) -> str:
-    workflow = WORKFLOW.read_text(encoding='utf-8')
+def step_script(start: str, end: str | None = None, workflow: Path = WORKFLOW) -> str:
+    workflow = workflow.read_text(encoding='utf-8')
     step = workflow.split(start, 1)[1]
     if end:
         step = step.split(end, 1)[0]
     return textwrap.dedent(step.split('        run: |\n', 1)[1])
+
+
+def start_script_generation_step(workflow: Path) -> str:
+    end = (
+        '      - name: Build and verify Host image'
+        if workflow.name == 'pr-ci.yml'
+        else '      - name: Build image for scanning'
+    )
+    return step_script(
+        '      - name: Generate Host runtime startup script\n',
+        end,
+        workflow,
+    )
+
+
+def inline_start_script(workflow: Path) -> str:
+    step = start_script_generation_step(workflow)
+    match = re.search(
+        r"(?ms)^[ \t]*cat\s*>\s*start\.sh\s*<<[ \t]*"
+        r"(?P<quote>['\"]?)(?P<delimiter>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)[ \t]*\n"
+        r"(?P<body>.*?)^(?P=delimiter)[ \t]*$",
+        step,
+    )
+    if not match:
+        raise AssertionError(
+            f'{workflow.name} must generate start.sh directly with cat and a heredoc'
+        )
+    return textwrap.dedent(match.group('body'))
+
+
+def generate_start_script(workflow: Path, destination: Path) -> str:
+    expected = inline_start_script(workflow)
+    command = start_script_generation_step(workflow)
+    destination.mkdir(parents=True, exist_ok=True)
+    subprocess.run([BASH, '-ec', command], cwd=destination, check=True, timeout=10)
+    generated = (destination / 'start.sh').read_text(encoding='utf-8')
+    if generated != expected:
+        raise AssertionError(
+            f'{workflow.name} generation step did not write its inline heredoc to start.sh'
+        )
+    return generated
+
+
+def dockerfile_instructions(text: str) -> list[str]:
+    instructions = []
+    current = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.endswith('\\'):
+            current.append(line[:-1].rstrip())
+            continue
+        current.append(line)
+        instructions.append(' '.join(current))
+        current = []
+    if current:
+        instructions.append(' '.join(current))
+    return instructions
+
+
+def expand_docker_variables(value: str, variables: dict[str, str]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(2)
+        return variables.get(name, match.group(0))
+
+    return re.sub(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)', replace, value)
+
+
+def host_runtime_image(build_args: dict[str, str] | None = None) -> dict[str, object]:
+    instructions = dockerfile_instructions(
+        (ROOT / 'src/NexusAuth.Host/Dockerfile').read_text(encoding='utf-8')
+    )
+    final_stage = max(
+        index
+        for index, instruction in enumerate(instructions)
+        if instruction.split(None, 1)[0].upper() == 'FROM'
+    )
+    arguments = {}
+    environment = {}
+    copies = {}
+    workdir = '/'
+    entrypoint = []
+    build_args = build_args or {}
+
+    for instruction in instructions[final_stage + 1:]:
+        parts = instruction.split(None, 1)
+        operation = parts[0].upper()
+        remainder = parts[1] if len(parts) > 1 else ''
+        if operation == 'ARG':
+            for token in shlex.split(remainder):
+                name, separator, default = token.partition('=')
+                arguments[name] = build_args.get(name, default if separator else '')
+        elif operation == 'ENV':
+            tokens = shlex.split(remainder)
+            variables = arguments | environment
+            if tokens and '=' not in tokens[0]:
+                environment[tokens[0]] = expand_docker_variables(' '.join(tokens[1:]), variables)
+            else:
+                for token in tokens:
+                    name, _, value = token.partition('=')
+                    environment[name] = expand_docker_variables(value, variables)
+        elif operation == 'WORKDIR':
+            workdir = (
+                remainder
+                if remainder.startswith('/')
+                else posixpath.normpath(posixpath.join(workdir, remainder))
+            )
+        elif operation == 'COPY':
+            tokens = [token for token in shlex.split(remainder) if not token.startswith('--')]
+            sources, destination = tokens[:-1], tokens[-1]
+            if not destination.startswith('/'):
+                destination = posixpath.join(workdir, destination)
+            if len(sources) > 1 or destination.endswith('/'):
+                for source in sources:
+                    target = posixpath.join(destination, posixpath.basename(source))
+                    copies[posixpath.normpath(target)] = source
+            else:
+                copies[posixpath.normpath(destination)] = sources[0]
+        elif operation == 'ENTRYPOINT':
+            entrypoint = json.loads(remainder) if remainder.startswith('[') else ['/bin/sh', '-c', remainder]
+            if entrypoint and not entrypoint[0].startswith('/') and '/' in entrypoint[0]:
+                entrypoint[0] = posixpath.normpath(posixpath.join(workdir, entrypoint[0]))
+
+    return {
+        'entrypoint': entrypoint,
+        'environment': environment,
+        'copies': copies,
+        'workdir': workdir,
+    }
+
+
+def workflow_step_block(workflow: str, name: str) -> str:
+    marker = f'      - name: {name}\n'
+    block = workflow.split(marker, 1)[1]
+    return marker + block.split('\n      - ', 1)[0]
+
+
+def option_values(arguments: list[str], option: str) -> list[str]:
+    values = []
+    for index, argument in enumerate(arguments):
+        if argument == option:
+            if index + 1 < len(arguments):
+                values.append(arguments[index + 1])
+        elif argument.startswith(option + '='):
+            values.append(argument.split('=', 1)[1])
+    return values
+
+
+def host_image_configuration(coverage: str, mutation: str | None = None) -> dict[str, object]:
+    image = host_runtime_image({'coverage': coverage})
+    config = {
+        'entrypoint': image['entrypoint'],
+        'workdir': image['workdir'],
+        'env': dict(image['environment']),
+    }
+    if mutation == 'entrypoint':
+        config['entrypoint'] = ['/bin/sh']
+    elif mutation == 'coverage':
+        config['env']['COVERAGE'] = 'true' if coverage == 'false' else 'false'
+    return config
+
+
+MOCK_DOCKER = textwrap.dedent("""\
+    import json
+    import os
+    import pathlib
+    import subprocess
+    import sys
+
+    args = sys.argv[1:]
+    log = pathlib.Path(os.environ['MOCK_DOCKER_LOG'])
+    with log.open('a', encoding='utf-8') as handle:
+        handle.write(json.dumps(args) + '\\n')
+
+    configs_path = pathlib.Path(os.environ['MOCK_IMAGE_CONFIGS'])
+    configs = json.loads(configs_path.read_text(encoding='utf-8')) if configs_path.exists() else {}
+
+    if args[:2] == ['image', 'inspect']:
+        image = args[-1]
+        if image not in configs:
+            print(f'Unknown image: {image}', file=sys.stderr)
+            raise SystemExit(86)
+        config = configs[image]
+        output_format = args[args.index('--format') + 1]
+        if output_format == '{{json .Config.Entrypoint}}':
+            print(json.dumps(config['entrypoint']))
+        elif output_format == '{{.Config.WorkingDir}}':
+            print(config['workdir'])
+        elif output_format == '{{range .Config.Env}}{{println .}}{{end}}':
+            for name, value in config['env'].items():
+                print(f'{name}={value}')
+        else:
+            print(f'Unsupported inspect format: {output_format}', file=sys.stderr)
+            raise SystemExit(64)
+        raise SystemExit(0)
+
+    if args[:1] == ['run']:
+        if '--list-runtimes' in args:
+            print('Microsoft.NETCore.App 10.0.0')
+            print('Microsoft.AspNetCore.App 10.0.0')
+            raise SystemExit(0)
+        if '--entrypoint' in args and args[args.index('--entrypoint') + 1] == 'sh':
+            script_option = args.index('-ec')
+            image = args[script_option - 1]
+            probe = args[script_option + 1]
+            config = configs.get(image, {'env': {}})
+            container_env = dict(config.get('env', {}))
+            for index, argument in enumerate(args[:-1]):
+                if argument in ('--env', '-e'):
+                    name, _, value = args[index + 1].partition('=')
+                    container_env[name] = value
+
+            fs_root = pathlib.Path(os.environ['MOCK_FS_ROOT'])
+            probe = (
+                probe
+                .replace('/app/', str(fs_root / 'app') + '/')
+                .replace(
+                    '/opt/coverage-sidecar/',
+                    str(fs_root / 'opt/coverage-sidecar') + '/',
+                )
+                .replace('/usr/bin/env', str(fs_root / 'usr/bin/env'))
+            )
+            probe_env = os.environ.copy()
+            probe_env.pop('SIDECAR_DLL', None)
+            probe_env.update(container_env)
+            paths = [os.environ['MOCK_ID_BIN']]
+            if os.environ['MOCK_COVERAGE_TOOLS'] == '1':
+                paths.append(os.environ['MOCK_COVERAGE_BIN'])
+            paths.append(os.environ['MOCK_PROBE_BASE_PATH'])
+            probe_env['PATH'] = os.pathsep.join(paths)
+            result = subprocess.run(
+                [os.environ['MOCK_BASH'], '-ec', probe],
+                env=probe_env,
+            )
+            raise SystemExit(result.returncode)
+""")
+
+
+def create_docker_harness(
+    root: Path,
+    start_script: Path,
+    *,
+    coverage_tools: bool = True,
+    sidecar: bool = True,
+) -> tuple[dict[str, str], Path]:
+    root.mkdir(parents=True)
+    mock_bin = root / 'bin'
+    mock_bin.mkdir()
+    coverage_bin = root / 'coverage-bin'
+    coverage_bin.mkdir()
+
+    mock_script = root / 'mock_docker.py'
+    mock_script.write_text(MOCK_DOCKER, encoding='utf-8')
+    docker = mock_bin / 'docker'
+    docker.write_text(
+        '#!/bin/sh\nexec "$MOCK_PYTHON" "$MOCK_DOCKER_SCRIPT" "$@"\n',
+        encoding='utf-8',
+    )
+    docker.chmod(0o755)
+    identity = mock_bin / 'id'
+    identity.write_text('#!/bin/sh\nprintf "1654\\n"\n', encoding='utf-8')
+    identity.chmod(0o755)
+    coverage_tool = coverage_bin / 'dotnet-coverage'
+    coverage_tool.write_text('#!/bin/sh\nprintf "10.0.0\\n"\n', encoding='utf-8')
+    coverage_tool.chmod(0o755)
+
+    fs_root = root / 'image-root'
+    app = fs_root / 'app'
+    app.mkdir(parents=True)
+    shutil.copyfile(start_script, app / 'start.sh')
+    (app / 'start.sh').chmod(0o555)
+    (app / 'NexusAuth.Host.dll').touch()
+    (app / 'deploy.toml').touch()
+    env_binary = fs_root / 'usr/bin/env'
+    env_binary.parent.mkdir(parents=True)
+    env_binary.write_text('#!/bin/sh\n', encoding='utf-8')
+    env_binary.chmod(0o755)
+    sidecar_path = fs_root / 'opt/coverage-sidecar/Coverage.Sidecar.dll'
+    if sidecar:
+        sidecar_path.parent.mkdir(parents=True)
+        sidecar_path.touch()
+
+    configs = root / 'image-configs.json'
+    configs.write_text('{}', encoding='utf-8')
+    probe_paths = [
+        posixpath.dirname(BASH) if BASH else '',
+        '/usr/bin',
+        '/bin',
+    ]
+    env = os.environ | {
+        'PATH': str(mock_bin) + os.pathsep + os.environ.get('PATH', ''),
+        'MOCK_BASH': BASH or '',
+        'MOCK_COVERAGE_BIN': str(coverage_bin),
+        'MOCK_COVERAGE_TOOLS': '1' if coverage_tools else '0',
+        'MOCK_DOCKER_LOG': str(root / 'docker.jsonl'),
+        'MOCK_DOCKER_SCRIPT': str(mock_script),
+        'MOCK_FS_ROOT': str(fs_root),
+        'MOCK_ID_BIN': str(mock_bin),
+        'MOCK_IMAGE_CONFIGS': str(configs),
+        'MOCK_PROBE_BASE_PATH': os.pathsep.join(
+            path for path in dict.fromkeys(probe_paths) if path
+        ),
+        'MOCK_PYTHON': sys.executable,
+    }
+    return env, configs
+
+
+def run_docker_step(
+    step: str,
+    root: Path,
+    start_script: Path,
+    configs: dict[str, dict[str, object]],
+    *,
+    environment: dict[str, str] | None = None,
+    coverage_tools: bool = True,
+    sidecar: bool = True,
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+    env, configs_path = create_docker_harness(
+        root,
+        start_script,
+        coverage_tools=coverage_tools,
+        sidecar=sidecar,
+    )
+    configs_path.write_text(json.dumps(configs), encoding='utf-8')
+    result = subprocess.run(
+        [BASH, '-ec', step],
+        cwd=root,
+        env=env | (environment or {}),
+        capture_output=True,
+        text=True,
+        errors='replace',
+        timeout=5,
+    )
+    log = root / 'docker.jsonl'
+    calls = []
+    if log.exists():
+        calls = [
+            json.loads(line)
+            for line in log.read_text(encoding='utf-8').splitlines()
+        ]
+    return result, calls
+
+
+def evaluate_release_build_args(expression: str, *, target: str, coverage: bool) -> str:
+    match = re.fullmatch(
+        r"\$\{\{\s*inputs\.target == '([^']+)'\s*&&\s*"
+        r"format\('coverage=\{0\}',\s*inputs\.coverage\)\s*\|\|\s*''\s*\}\}",
+        expression.strip(),
+    )
+    if not match:
+        raise AssertionError(f'Unexpected release build-args expression: {expression!r}')
+    return f'coverage={str(coverage).lower()}' if target == match.group(1) else ''
 
 
 class ReleaseHardeningTests(unittest.TestCase):
@@ -165,15 +525,39 @@ class ReleaseHardeningTests(unittest.TestCase):
         self.assertIn('Microsoft.NETCore.App $expected', runtime_job)
         self.assertIn('Microsoft.AspNetCore.App $expected', runtime_job)
 
-    def test_host_startup_scripts_check_mapped_config_permissions(self) -> None:
-        for relative in ('.github/workflows/pr-ci.yml', '.github/workflows/nexus-auth-release.yml'):
-            workflow = (ROOT / relative).read_text(encoding='utf-8')
+    def test_host_startup_scripts_are_inline_and_check_mapped_config_permissions(self) -> None:
+        for workflow_path in WORKFLOWS:
+            relative = workflow_path.relative_to(ROOT)
+            workflow = workflow_path.read_text(encoding='utf-8')
             with self.subTest(workflow=relative):
-                self.assertIn('check_config_readability()', workflow)
-                self.assertIn('"/app/appsettings.json"', workflow)
-                self.assertIn('"/app/appsettings.${environment_name}.json"', workflow)
-                self.assertIn('[ ! -r "$config" ]', workflow)
-                self.assertIn('chmod 0555 start.sh', workflow)
+                generation = start_script_generation_step(workflow_path)
+                self.assertNotRegex(
+                    workflow,
+                    r'(?m)^\s*(?:cp|install)\b[^\n]*\.github/scripts/host-start\.sh',
+                )
+                self.assertNotIn('.github/scripts/host-start.sh', generation)
+                self.assertRegex(
+                    generation,
+                    r"(?m)^[ \t]*cat\s*>\s*start\.sh\s*<<[ \t]*"
+                    r"['\"]?[A-Za-z_][A-Za-z0-9_]*['\"]?[ \t]*$",
+                )
+                self.assertIn('chmod 0555 start.sh', generation)
+
+                inline = inline_start_script(workflow_path)
+                for required in (
+                    'dotnet-coverage collect',
+                    'SERVICEUK',
+                    'Coverage.Sidecar.dll',
+                    'NexusAuth.Host.dll',
+                ):
+                    self.assertIn(required, inline)
+                self.assertRegex(inline, r'\b6200\b')
+                self.assertRegex(inline, r'\b8080\b')
+                self.assertIn('check_config_readability()', inline)
+                self.assertIn('"/app/appsettings.json"', inline)
+                self.assertIn('"/app/appsettings.${environment_name}.json"', inline)
+                self.assertIn('-e "$config"', inline)
+                self.assertIn('! -r "$config"', inline)
 
         dockerfile = (ROOT / 'src/NexusAuth.Host/Dockerfile').read_text(encoding='utf-8')
         self.assertIn('RUN chmod 0555 /app/start.sh', dockerfile)
@@ -181,59 +565,524 @@ class ReleaseHardeningTests(unittest.TestCase):
         self.assertIn('USER $APP_UID', dockerfile)
 
     @unittest.skipUnless(BASH, 'Bash is required to execute the generated start script')
-    def test_release_start_script_controls_coverage_sidecar(self) -> None:
-        generate = step_script(
-            '      - name: Generate Host runtime startup script\n',
-            '      - name: Build image for scanning',
+    def test_host_image_entrypoint_uses_workflow_start_script_and_coverage_arg(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            for workflow in WORKFLOWS:
+                with self.subTest(workflow=workflow.name):
+                    destination = base / workflow.stem
+                    destination.mkdir()
+                    generated = generate_start_script(workflow, destination)
+                    context_script = destination / 'start.sh'
+                    self.assertTrue(context_script.stat().st_mode & 0o111)
+
+                    for build_args, expected_coverage in (
+                        ({}, 'false'),
+                        ({'coverage': 'false'}, 'false'),
+                        ({'coverage': 'true'}, 'true'),
+                    ):
+                        with self.subTest(workflow=workflow.name, build_args=build_args):
+                            image = host_runtime_image(build_args)
+                            self.assertEqual(image['entrypoint'], ['/app/start.sh'])
+                            self.assertEqual(image['environment'].get('COVERAGE'), expected_coverage)
+                            copied_source = image['copies'].get(image['entrypoint'][0])
+                            self.assertEqual(copied_source, 'start.sh')
+                            self.assertEqual((destination / copied_source).read_text(), generated)
+
+            pr_script, release_script = (
+                (base / workflow.stem / 'start.sh').read_bytes() for workflow in WORKFLOWS
+            )
+            self.assertEqual(pr_script, release_script, 'PR and release must generate identical start.sh')
+
+    @unittest.skipUnless(BASH, 'Bash is required to execute the Host build step')
+    def test_pr_ci_host_build_checks_coverage_entrypoint_and_runtime_dependencies(self) -> None:
+        build_host = step_script(
+            '      - name: Build and verify Host image\n',
+            '      - name: Build and verify Workbench API image',
+            WORKFLOW.with_name('pr-ci.yml'),
         )
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            subprocess.run([BASH, '-ec', generate], cwd=root, check=True, timeout=10)
-            # Run the generated script against a temporary copy of the image layout.
-            script = (root / 'start.sh').read_text(encoding='utf-8')
-            script = script.replace('/app/', './app/').replace('/opt/coverage-sidecar/', './opt/coverage-sidecar/')
-            default = './opt/coverage-sidecar/Coverage.Sidecar.dll'
-            (root / default).parent.mkdir(parents=True)
-            (root / default).touch()
-            (root / 'custom.dll').touch()
+            base = Path(temp)
+            generated_root = base / 'generated'
+            generate_start_script(WORKFLOW.with_name('pr-ci.yml'), generated_root)
+            generated_script = generated_root / 'start.sh'
 
-            # Host exit stops the sidecar, so wait for its call to be recorded first.
-            dotnet = root / 'dotnet'
-            dotnet.write_text(r"""#!/bin/sh
-printf '%s\n' "$*"
-if [ "$1" != NexusAuth.Host.dll ]; then
-    touch sidecar.started
-elif [ "$COVERAGE" = true ]; then
-    attempts=0
-    while [ ! -f sidecar.started ]; do
-        attempts=$((attempts + 1))
-        [ "$attempts" -le 100 ] || exit 1
-        sleep 0.02
-    done
-fi
-""", encoding='utf-8')
-            dotnet.chmod(0o755)
-
-            host = 'NexusAuth.Host.dll --urls http://+:8080'
-            cases = (
-                ('true', '', 0, [host, f'{default} --urls http://+:6200']),
-                ('true', 'custom.dll', 0, [host, 'custom.dll --urls http://+:6200']),
-                ('true', 'missing.dll', 1, []),
-                ('false', 'missing.dll', 0, [host]),
+            scenarios = (
+                ('success', True, True, None, True, None),
+                ('wrong-entrypoint', True, True, 'entrypoint', False, 'ENTRYPOINT'),
+                ('wrong-coverage', True, True, 'coverage', False, 'COVERAGE'),
+                ('missing-dotnet-coverage', False, True, None, False, None),
+                ('missing-sidecar', True, False, None, False, None),
             )
-            for coverage, override, status, calls in cases:
-                with self.subTest(coverage=coverage, override=override):
-                    (root / 'sidecar.started').unlink(missing_ok=True)
-                    env = dict(os.environ, COVERAGE=coverage, SIDECAR_DLL=override)
-                    env['PATH'] = temp + os.pathsep + env['PATH']
-                    result = subprocess.run(
-                        [BASH, '-c', script], cwd=root, env=env,
-                        capture_output=True, text=True, timeout=10,
+            for (
+                name,
+                coverage_tools,
+                sidecar,
+                mutation,
+                succeeds,
+                expected_error,
+            ) in scenarios:
+                with self.subTest(case=name):
+                    case_root = base / name
+                    configs = {
+                        'nexusauth-host:ci': host_image_configuration(
+                            'false',
+                            'coverage' if mutation == 'coverage' else None,
+                        ),
+                        'nexusauth-host:ci-coverage': host_image_configuration(
+                            'true',
+                            'entrypoint' if mutation == 'entrypoint' else None,
+                        ),
+                    }
+                    host_file = case_root / 'Host.Dockerfile'
+                    result, calls = run_docker_step(
+                        build_host,
+                        case_root,
+                        generated_script,
+                        configs,
+                        environment={'HOST_FILE': str(host_file)},
+                        coverage_tools=coverage_tools,
+                        sidecar=sidecar,
                     )
-                    self.assertEqual(result.returncode, status, result.stderr)
-                    self.assertCountEqual(result.stdout.splitlines(), calls)
-                    if status:
-                        self.assertIn("'missing.dll' does not exist", result.stderr)
+
+                    if expected_error:
+                        self.assertIn(expected_error, result.stderr)
+                    if not succeeds:
+                        self.assertNotEqual(result.returncode, 0)
+                        continue
+
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    builds = [call for call in calls if call[:1] == ['build']]
+                    self.assertEqual(
+                        [
+                            (
+                                option_values(call, '--build-arg'),
+                                option_values(call, '-f'),
+                                option_values(call, '-t'),
+                            )
+                            for call in builds
+                        ],
+                        [
+                            (['coverage=false'], [str(host_file)], ['nexusauth-host:ci']),
+                            (
+                                ['coverage=true'],
+                                [str(host_file)],
+                                ['nexusauth-host:ci-coverage'],
+                            ),
+                        ],
+                    )
+                    probes = [
+                        call for call in calls
+                        if call[:1] == ['run']
+                        and option_values(call, '--entrypoint') == ['sh']
+                    ]
+                    self.assertEqual(len(probes), 2)
+                    self.assertCountEqual(
+                        [
+                            value
+                            for call in probes
+                            for value in option_values(call, '--env')
+                        ],
+                        ['REQUIRE_COVERAGE=false', 'REQUIRE_COVERAGE=true'],
+                    )
+                    self.assertTrue(any('--list-runtimes' in call for call in calls))
+
+    def test_coverage_release_input_only_reaches_host_build(self) -> None:
+        release = WORKFLOW.read_text(encoding='utf-8')
+        release_input = re.search(
+            r'(?ms)^      coverage:\n(?P<body>(?:        [^\n]*\n)+)',
+            release,
+        )
+        self.assertIsNotNone(release_input)
+        self.assertIn('required: false', release_input.group('body'))
+        self.assertIn('default: false', release_input.group('body'))
+        self.assertIn('type: boolean', release_input.group('body'))
+
+        build_image = workflow_step_block(release, 'Build image for scanning')
+        build_args = re.search(r'(?m)^\s*build-args:\s*(.+?)\s*$', build_image)
+        self.assertIsNotNone(build_args)
+        for target, coverage, expected in (
+            ('host', True, 'coverage=true'),
+            ('host', False, 'coverage=false'),
+            ('api', True, ''),
+            ('dashboard', True, ''),
+        ):
+            with self.subTest(target=target, coverage=coverage):
+                self.assertEqual(
+                    evaluate_release_build_args(
+                        build_args.group(1),
+                        target=target,
+                        coverage=coverage,
+                    ),
+                    expected,
+                )
+
+        host_workflow = (ROOT / '.github/workflows/nexus-auth-docker-image.yml').read_text(
+            encoding='utf-8'
+        )
+        host_input = re.search(
+            r'(?ms)^      coverage:\n(?P<body>(?:        [^\n]*\n)+)',
+            host_workflow,
+        )
+        self.assertIsNotNone(host_input)
+        self.assertIn('default: false', host_input.group('body'))
+        self.assertIn('type: boolean', host_input.group('body'))
+        self.assertIn('coverage: ${{ inputs.coverage }}', host_workflow)
+
+        api_workflow = (
+            ROOT / '.github/workflows/nexus-auth-workbench-api-docker-image.yml'
+        ).read_text(encoding='utf-8')
+        self.assertNotRegex(api_workflow, r'(?m)^\s+coverage:')
+
+    @unittest.skipUnless(BASH, 'Bash is required to execute the Host runtime contract step')
+    def test_release_host_runtime_contract_checks_entrypoint_and_coverage_dependencies(self) -> None:
+        verify_host = step_script(
+            '      - name: Verify Host runtime contract\n',
+            '      - name: Scan image',
+            WORKFLOW,
+        )
+        image = 'nexusauth-release:scan'
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            generated_root = base / 'generated'
+            generate_start_script(WORKFLOW, generated_root)
+            generated_script = generated_root / 'start.sh'
+
+            scenarios = (
+                ('coverage-disabled', 'false', False, False, None, True, None),
+                ('coverage-enabled', 'true', True, True, None, True, None),
+                ('wrong-entrypoint', 'false', True, True, 'entrypoint', False, 'ENTRYPOINT'),
+                ('wrong-coverage', 'true', True, True, 'coverage', False, 'COVERAGE'),
+                ('missing-dotnet-coverage', 'true', False, True, None, False, None),
+                ('missing-sidecar', 'true', True, False, None, False, None),
+            )
+            for (
+                name,
+                expected_coverage,
+                coverage_tools,
+                sidecar,
+                mutation,
+                succeeds,
+                expected_error,
+            ) in scenarios:
+                with self.subTest(case=name):
+                    case_root = base / name
+                    result, calls = run_docker_step(
+                        verify_host,
+                        case_root,
+                        generated_script,
+                        {
+                            image: host_image_configuration(
+                                expected_coverage,
+                                mutation,
+                            )
+                        },
+                        environment={
+                            'HOST_IMAGE': image,
+                            'EXPECTED_COVERAGE': expected_coverage,
+                        },
+                        coverage_tools=coverage_tools,
+                        sidecar=sidecar,
+                    )
+
+                    if expected_error:
+                        self.assertIn(expected_error, result.stderr)
+                    if not succeeds:
+                        self.assertNotEqual(result.returncode, 0)
+                        continue
+
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(
+                        len([call for call in calls if call[:2] == ['image', 'inspect']]),
+                        3,
+                    )
+                    probes = [
+                        call for call in calls
+                        if call[:1] == ['run']
+                        and option_values(call, '--entrypoint') == ['sh']
+                    ]
+                    self.assertEqual(len(probes), 1)
+                    self.assertEqual(
+                        option_values(probes[0], '--env'),
+                        [f'REQUIRE_COVERAGE={expected_coverage}'],
+                    )
+
+    @unittest.skipUnless(BASH, 'Bash is required to execute the generated start script')
+    def test_host_start_script_runs_coverage_collect_and_cleans_up(self) -> None:
+        mock_process = textwrap.dedent("""\
+            import json
+            import os
+            import pathlib
+            import sys
+            import time
+
+            command = os.environ['MOCK_COMMAND']
+            args = sys.argv[1:]
+            log_dir = pathlib.Path(os.environ['MOCK_LOG_DIR'])
+            marker = pathlib.Path(os.environ['MOCK_HOST_DONE'])
+
+            if command == 'dotnet-coverage':
+                category = 'collect'
+            elif args and pathlib.Path(args[0]).name == 'Coverage.Sidecar.dll':
+                category = 'sidecar'
+            elif args and pathlib.Path(args[0]).name == 'NexusAuth.Host.dll':
+                category = 'host'
+            else:
+                category = 'other'
+
+            with (log_dir / f'{category}.log').open('a', encoding='utf-8') as log:
+                log.write(json.dumps(args) + '\\n')
+
+            if command == 'dotnet-coverage':
+                try:
+                    separator = args.index('--')
+                except ValueError:
+                    raise SystemExit(64)
+                child = args[separator + 1:]
+                if not child:
+                    raise SystemExit(64)
+                os.execvp(child[0], child)
+
+            if category == 'sidecar':
+                deadline = time.monotonic() + 1
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if marker.exists():
+                    time.sleep(0.1)
+            elif category == 'host':
+                marker.touch()
+            elif category == 'other':
+                raise SystemExit(64)
+        """)
+        wrapper = textwrap.dedent("""\
+            #!/bin/sh
+            MOCK_COMMAND={name} exec "$MOCK_PYTHON" "$MOCK_SCRIPT" "$@"
+        """)
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            for workflow in WORKFLOWS:
+                workflow_root = base / workflow.stem
+                workflow_root.mkdir()
+                generated = generate_start_script(workflow, workflow_root)
+                self.assertEqual(
+                    generated,
+                    inline_start_script(workflow),
+                    workflow.name,
+                )
+
+                cases = (
+                    'default',
+                    'custom-output-and-sidecar',
+                    'missing-serviceuk',
+                    'empty-serviceuk',
+                    'missing-sidecar',
+                    'coverage-disabled',
+                )
+                for case in cases:
+                    with self.subTest(workflow=workflow.name, case=case):
+                        case_root = workflow_root / case
+                        case_root.mkdir()
+                        logs = case_root / 'logs'
+                        logs.mkdir()
+                        mock_bin = case_root / 'bin'
+                        mock_bin.mkdir()
+                        mock_script = case_root / 'mock.py'
+                        mock_script.write_text(mock_process, encoding='utf-8')
+                        for name in ('dotnet', 'dotnet-coverage'):
+                            executable = mock_bin / name
+                            executable.write_text(
+                                wrapper.format(name=name),
+                                encoding='utf-8',
+                            )
+                            executable.chmod(0o755)
+
+                        env = os.environ.copy()
+                        for key in (
+                            'COVERAGE',
+                            'SERVICEUK',
+                            'DOTNET_COVERAGE_DIR',
+                            'DOTNET_COVERAGE_OUTPUT',
+                            'DOTNET_COVERAGE_FORMAT',
+                            'DOTNET_COVERAGE_INCLUDE_FILES',
+                            'SIDECAR_DLL',
+                        ):
+                            env.pop(key, None)
+                        env.update({
+                            'PATH': str(mock_bin) + os.pathsep + env.get('PATH', ''),
+                            'MOCK_LOG_DIR': str(logs),
+                            'MOCK_HOST_DONE': str(case_root / 'host.done'),
+                            'MOCK_PYTHON': sys.executable,
+                            'MOCK_SCRIPT': str(mock_script),
+                        })
+
+                        default_sidecar = (
+                            case_root / 'opt/coverage-sidecar/Coverage.Sidecar.dll'
+                        )
+                        default_sidecar.parent.mkdir(parents=True)
+                        default_sidecar.touch()
+
+                        # Run the copied script without host filesystem paths or a network listener.
+                        local_script = re.sub(
+                            r'/coverage(?=$|[/"}\s])',
+                            str(case_root / 'coverage'),
+                            re.sub(
+                                r'\(echo > "/dev/tcp/[^\n]+?\) 2>/dev/null',
+                                'true',
+                                generated,
+                            )
+                            .replace(
+                                '/opt/coverage-sidecar',
+                                str(case_root / 'opt/coverage-sidecar'),
+                            )
+                            .replace('/app/', str(case_root / 'app') + '/'),
+                        )
+
+                        def read_log(category: str) -> list[list[str]]:
+                            path = logs / f'{category}.log'
+                            if not path.exists():
+                                return []
+                            return [
+                                json.loads(line)
+                                for line in path.read_text(encoding='utf-8').splitlines()
+                            ]
+
+                        expected_failure = False
+                        expected_sidecar = default_sidecar
+                        expected_coverage_dir = case_root / 'coverage'
+                        expected_output = expected_coverage_dir / 'coverage.cobertura.xml'
+                        expected_format = 'cobertura'
+                        expected_include = None
+                        env['COVERAGE'] = 'true'
+                        env['SERVICEUK'] = 'nexus-auth-host'
+
+                        if case == 'custom-output-and-sidecar':
+                            expected_sidecar = (
+                                case_root / 'custom-sidecar/Coverage.Sidecar.dll'
+                            )
+                            expected_sidecar.parent.mkdir(parents=True)
+                            expected_sidecar.touch()
+                            expected_coverage_dir = case_root / 'coverage-custom'
+                            expected_output = case_root / 'reports' / 'host.xml'
+                            expected_output.parent.mkdir()
+                            expected_format = 'xml'
+                            expected_include = '/app/NexusAuth.Host.dll'
+                            env.update({
+                                'SERVICEUK': 'nexus-auth-prod',
+                                'DOTNET_COVERAGE_DIR': str(expected_coverage_dir),
+                                'DOTNET_COVERAGE_OUTPUT': str(expected_output),
+                                'DOTNET_COVERAGE_FORMAT': expected_format,
+                                'DOTNET_COVERAGE_INCLUDE_FILES': expected_include,
+                                'SIDECAR_DLL': str(expected_sidecar),
+                            })
+                        elif case == 'missing-serviceuk':
+                            expected_failure = True
+                            env.pop('SERVICEUK')
+                        elif case == 'empty-serviceuk':
+                            expected_failure = True
+                            env['SERVICEUK'] = ''
+                        elif case == 'missing-sidecar':
+                            expected_failure = True
+                            expected_sidecar = (
+                                case_root / 'missing/Coverage.Sidecar.dll'
+                            )
+                            env['SIDECAR_DLL'] = str(expected_sidecar)
+                        elif case == 'coverage-disabled':
+                            env['COVERAGE'] = 'false'
+                            env.pop('SERVICEUK')
+                            env['SIDECAR_DLL'] = str(
+                                case_root / 'missing/Coverage.Sidecar.dll'
+                            )
+
+                        result = subprocess.run(
+                            [BASH, '-c', local_script],
+                            cwd=case_root,
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                        )
+
+                        collect_calls = read_log('collect')
+                        host_calls = read_log('host')
+                        sidecar_calls = read_log('sidecar')
+                        self.assertEqual(read_log('other'), [])
+
+                        if expected_failure:
+                            self.assertNotEqual(
+                                result.returncode,
+                                0,
+                                result.stdout + result.stderr,
+                            )
+                            self.assertEqual(collect_calls, [])
+                            self.assertEqual(host_calls, [])
+                            invalid_input = (
+                                str(expected_sidecar)
+                                if case == 'missing-sidecar'
+                                else 'SERVICEUK'
+                            )
+                            self.assertIn(invalid_input, result.stderr)
+                            continue
+
+                        self.assertEqual(
+                            result.returncode,
+                            0,
+                            result.stdout + result.stderr,
+                        )
+                        if case == 'coverage-disabled':
+                            self.assertEqual(collect_calls, [])
+                            self.assertEqual(sidecar_calls, [])
+                            self.assertEqual(len(host_calls), 1)
+                            self.assertEqual(
+                                Path(host_calls[0][0]).name,
+                                'NexusAuth.Host.dll',
+                            )
+                            self.assertEqual(
+                                host_calls[0][1:],
+                                ['--urls', 'http://+:8080'],
+                            )
+                            continue
+
+                        self.assertEqual(len(collect_calls), 1)
+                        collect = collect_calls[0]
+                        self.assertEqual(collect[0], 'collect')
+                        separator = collect.index('--')
+                        options = collect[1:separator]
+                        self.assertEqual(len(options) % 2, 0, collect)
+                        parsed = dict(zip(options[::2], options[1::2]))
+                        expected_options = {
+                            '--session-id': env['SERVICEUK'],
+                            '--output': str(expected_output),
+                            '--output-format': expected_format,
+                        }
+                        if expected_include:
+                            expected_options['--include-files'] = expected_include
+                        self.assertEqual(parsed, expected_options)
+                        host_command = collect[separator + 1:]
+                        self.assertEqual(host_command[0], 'dotnet')
+                        self.assertEqual(
+                            Path(host_command[1]).name,
+                            'NexusAuth.Host.dll',
+                        )
+                        self.assertEqual(
+                            host_command[2:],
+                            ['--urls', 'http://+:8080'],
+                        )
+
+                        self.assertEqual(len(host_calls), 1)
+                        self.assertEqual(
+                            Path(host_calls[0][0]).name,
+                            'NexusAuth.Host.dll',
+                        )
+                        self.assertEqual(
+                            host_calls[0][1:],
+                            ['--urls', 'http://+:8080'],
+                        )
+                        self.assertEqual(
+                            sidecar_calls,
+                            [[str(expected_sidecar), '--urls', 'http://+:6200']],
+                        )
+                        self.assertTrue(expected_coverage_dir.is_dir())
 
     def test_runtime_pins_include_a_fixed_supported_patch(self) -> None:
         expected_host = (

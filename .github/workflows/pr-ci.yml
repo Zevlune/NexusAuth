@@ -143,10 +143,11 @@ jobs:
         shell: bash
         run: |
           cat > start.sh <<'EOF'
-          #!/bin/sh
-          set -eu
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
 
           app_pid=""
+          sidecar_pid=""
 
           # Path-mapped configuration replaces the image file after build. Check
           # readability as the non-root runtime user before starting .NET.
@@ -164,16 +165,130 @@ jobs:
           }
           check_config_readability
 
-          # Forward container stop signals to the background .NET process.
-          stop_app() {
-            [ -z "$app_pid" ] || kill "$app_pid" 2>/dev/null || true
-          }
-          trap stop_app INT TERM EXIT
+          # Stop both the Host collector and its coverage sidecar.
+          stop_children() {
+            local status="${1:-0}"
+            trap - EXIT INT TERM
 
-          # PR CI disables the coverage sidecar and starts only the Host application.
-          dotnet NexusAuth.Host.dll --urls "http://+:8080" &
-          app_pid=$!
-          wait "$app_pid"
+            if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
+              kill -TERM "$app_pid" 2>/dev/null || true
+            fi
+            if [[ -n "$sidecar_pid" ]] && kill -0 "$sidecar_pid" 2>/dev/null; then
+              kill -TERM "$sidecar_pid" 2>/dev/null || true
+            fi
+
+            [[ -z "$app_pid" ]] || wait "$app_pid" 2>/dev/null || true
+            [[ -z "$sidecar_pid" ]] || wait "$sidecar_pid" 2>/dev/null || true
+            exit "$status"
+          }
+
+          forward_signal() {
+            stop_children "$1"
+          }
+
+          trap 'forward_signal 130' INT
+          trap 'forward_signal 143' TERM
+          trap 'stop_children $?' EXIT
+
+          start_sidecar() {
+            local port="6200"
+            local sidecar_dll="${SIDECAR_DLL:-/opt/coverage-sidecar/Coverage.Sidecar.dll}"
+
+            if [[ ! -f "$sidecar_dll" ]]; then
+              echo "Sidecar is enabled, but '$sidecar_dll' does not exist." >&2
+              exit 1
+            fi
+
+            dotnet "$sidecar_dll" --urls "http://+:${port}" &
+            sidecar_pid=$!
+
+            for _attempt in {1..50}; do
+              if ! kill -0 "$sidecar_pid" 2>/dev/null; then
+                echo "Coverage sidecar exited during startup." >&2
+                wait "$sidecar_pid" 2>/dev/null || true
+                exit 70
+              fi
+              if (echo > "/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+                return 0
+              fi
+              sleep 0.1
+            done
+
+            echo "Coverage sidecar did not listen on port ${port}." >&2
+            exit 70
+          }
+
+          run_application() {
+            local coverage_enabled="${COVERAGE:-false}"
+
+            if [[ "$coverage_enabled" == "true" ]]; then
+              local service_uk="${SERVICEUK:?SERVICEUK is required when COVERAGE=true}"
+              local coverage_dir="${DOTNET_COVERAGE_DIR:-/coverage}"
+              local coverage_format="${DOTNET_COVERAGE_FORMAT:-cobertura}"
+              local output="${DOTNET_COVERAGE_OUTPUT:-${coverage_dir}/coverage.cobertura.xml}"
+              local coverage_args=()
+
+              mkdir -p "$coverage_dir"
+              if [[ -n "${DOTNET_COVERAGE_INCLUDE_FILES:-}" ]]; then
+                coverage_args+=(--include-files "${DOTNET_COVERAGE_INCLUDE_FILES}")
+              fi
+
+              dotnet-coverage collect \
+                --session-id "${service_uk}" \
+                --output "${output}" \
+                --output-format "${coverage_format}" \
+                "${coverage_args[@]+"${coverage_args[@]}"}" \
+                -- dotnet NexusAuth.Host.dll --urls "http://+:8080" &
+            else
+              dotnet NexusAuth.Host.dll --urls "http://+:8080" &
+            fi
+
+            app_pid=$!
+
+            local completed_pid=""
+            local status=0
+
+            if [[ -n "$sidecar_pid" ]]; then
+              if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+                if wait -n -p completed_pid "$app_pid" "$sidecar_pid"; then
+                  status=0
+                else
+                  status=$?
+                fi
+                if [[ "$completed_pid" == "$sidecar_pid" && "$status" -eq 0 ]]; then
+                  status=1
+                fi
+              else
+                # Bash before 5.1 lacks wait -n -p; poll while preserving exit statuses.
+                while kill -0 "$app_pid" 2>/dev/null && kill -0 "$sidecar_pid" 2>/dev/null; do
+                  sleep 0.1
+                done
+                if ! kill -0 "$app_pid" 2>/dev/null; then
+                  if wait "$app_pid"; then status=0; else status=$?; fi
+                elif wait "$sidecar_pid"; then
+                  status=1
+                else
+                  status=$?
+                fi
+              fi
+            elif wait "$app_pid"; then
+              status=0
+            else
+              status=$?
+            fi
+
+            stop_children "$status"
+          }
+
+          if [[ "${COVERAGE:-false}" == "true" ]]; then
+            if [[ -z "${SERVICEUK:-}" ]]; then
+              echo "SERVICEUK is required when COVERAGE=true." >&2
+              exit 1
+            fi
+            start_sidecar
+          fi
+
+          run_application
           EOF
           chmod 0555 start.sh
       - name: Build and verify Host image
@@ -181,14 +296,65 @@ jobs:
         env:
           HOST_FILE: ${{ steps.host_dockerfile.outputs.file }}
         run: |
-          # 仅 Host 使用 coverage 基础镜像、启动脚本和 deploy.toml。
+          verify_host_metadata() {
+            local image="$1"
+            local expected_coverage="$2"
+            local entrypoint working_dir coverage_value
+
+            entrypoint=$(docker image inspect --format '{{json .Config.Entrypoint}}' "$image")
+            if [[ "$entrypoint" != '["/app/start.sh"]' ]]; then
+              echo "::error::Host 镜像 ENTRYPOINT 必须为 [\"/app/start.sh\"]，实际为 $entrypoint。" >&2
+              return 1
+            fi
+
+            working_dir=$(docker image inspect --format '{{.Config.WorkingDir}}' "$image")
+            if [[ "$working_dir" != "/app" && "$working_dir" != "/app/" ]]; then
+              echo "::error::Host 镜像 WORKDIR 必须为 /app，实际为 '$working_dir'。" >&2
+              return 1
+            fi
+
+            coverage_value=$(
+              docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image" \
+                | sed -n 's/^COVERAGE=//p' \
+                | tail -n 1
+            )
+            if [[ "$coverage_value" != "$expected_coverage" ]]; then
+              echo "::error::coverage=$expected_coverage 时 Host 镜像的 COVERAGE 必须为 $expected_coverage，实际为 '$coverage_value'。" >&2
+              return 1
+            fi
+          }
+
+          verify_host_runtime() {
+            local image="$1"
+            local require_coverage="$2"
+
+            docker run --rm --network none --env REQUIRE_COVERAGE="$require_coverage" \
+              --entrypoint sh "$image" -ec '
+                test "$(id -u)" -ne 0
+                test -r /app/NexusAuth.Host.dll
+                test -x /app/start.sh
+                test -r /app/deploy.toml
+                test -x /usr/bin/env
+                command -v bash >/dev/null 2>&1
+                bash -n /app/start.sh
+                if [ "$REQUIRE_COVERAGE" = "true" ]; then
+                  command -v dotnet-coverage >/dev/null 2>&1
+                  dotnet-coverage --version >/dev/null
+                  sidecar="${SIDECAR_DLL:-/opt/coverage-sidecar/Coverage.Sidecar.dll}"
+                  test -f "$sidecar"
+                fi
+              '
+          }
+
+          # 验证两种 coverage 构建参数都映射到镜像配置，并检查运行时依赖。
           docker build --build-arg coverage=false -f "$HOST_FILE" -t nexusauth-host:ci .
-          docker run --rm --network none --entrypoint sh nexusauth-host:ci -ec '
-            test "$(id -u)" -ne 0
-            test -r /app/NexusAuth.Host.dll
-            test -x /app/start.sh
-            test -r /app/deploy.toml
-          '
+          verify_host_metadata nexusauth-host:ci false
+          verify_host_runtime nexusauth-host:ci false
+
+          docker build --build-arg coverage=true -f "$HOST_FILE" -t nexusauth-host:ci-coverage .
+          verify_host_metadata nexusauth-host:ci-coverage true
+          verify_host_runtime nexusauth-host:ci-coverage true
+
           runtimes=$(docker run --rm --network none --entrypoint dotnet nexusauth-host:ci --list-runtimes)
           grep -E '^Microsoft\.NETCore\.App 10\.' <<< "$runtimes"
           grep -E '^Microsoft\.AspNetCore\.App 10\.' <<< "$runtimes"
